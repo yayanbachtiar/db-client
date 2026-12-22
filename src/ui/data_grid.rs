@@ -3,7 +3,7 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
-use crate::app::{DbClientApp, Screen};
+use crate::app::{DbClientApp, GridViewMode, Screen};
 use crate::mock::{FilterChip, FilterOp, PendingEdit};
 use crate::theme::{
     env_badge, font_mono, font_mono_medium, font_sans_medium, font_sans_semibold, is_neo,
@@ -23,7 +23,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             egui::Key::S,
         ))
     });
-    if commit_pressed && !app.current_table_edits().is_empty() && app.can_edit_active_table() {
+    if commit_pressed && app.total_pending_for_active() > 0 && app.can_edit_active_table() {
         app.commit_pending_edits(&ctx);
     }
 
@@ -176,7 +176,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                         for tbl in schema_tables {
                             let active = tbl.name == app.active_table;
-                            let has_dirty = app.pending_edits.iter().any(|e| e.table == tbl.name);
+                            let has_dirty = app.is_table_dirty(&tbl.name);
                             let row_w = ui.available_width();
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
@@ -365,14 +365,17 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             });
         });
 
-    // Pending changes bar (smooth slide-in when active table has staged edits)
+    // Pending changes bar + expandable Diff preview drawer
     let active_edits: Vec<PendingEdit> = app.current_table_edits();
+    let active_deletes = app.current_table_deletes();
+    let active_inserts = app.current_table_inserts();
+    let total_pending = active_edits.len() + active_deletes.len() + active_inserts.len();
     let bar_t = ui.ctx().animate_bool_with_time(
         Id::unique("pending_bar_visible"),
-        !active_edits.is_empty(),
+        total_pending > 0,
         0.18,
     );
-    if !active_edits.is_empty() && bar_t > 0.01 {
+    if total_pending > 0 && bar_t > 0.01 {
         let can_edit = app.can_edit_active_table();
         let bar_h = 52.0 * bar_t;
         egui::Panel::bottom("pending_changes_bar")
@@ -386,33 +389,201 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     fx::pulsing_dot(ui, Color32::from_rgb(0xd9, 0x77, 0x06), true);
+                    let mut parts = Vec::new();
+                    if !active_edits.is_empty() {
+                        parts.push(format!("{} update", active_edits.len()));
+                    }
+                    if !active_inserts.is_empty() {
+                        parts.push(format!("{} insert", active_inserts.len()));
+                    }
+                    if !active_deletes.is_empty() {
+                        parts.push(format!("{} hapus", active_deletes.len()));
+                    }
                     ui.label(
-                        RichText::new(format!(
-                            "{} perubahan belum disimpan",
-                            active_edits.len()
-                        ))
-                        .font(font_sans_medium(12.5))
-                        .color(Color32::from_rgb(0x2b, 0x24, 0x10)),
+                        RichText::new(format!("{total_pending} perubahan ({})", parts.join(" · ")))
+                            .font(font_sans_semibold(12.5))
+                            .color(Color32::from_rgb(0x11, 0x11, 0x11)),
                     );
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
+                    let preview = if let Some(e) = active_edits.first() {
+                        format!("{}  ({} → {})", e.column, e.old_value, e.new_value)
+                    } else if let Some(ins) = active_inserts.first() {
+                        format!("+ INSERT ({} kolom)", ins.len())
+                    } else if let Some((pk_col, pk_val)) = active_deletes.first() {
+                        format!("- DELETE WHERE {pk_col} = {pk_val}")
+                    } else {
+                        String::new()
+                    };
                     ui.label(
-                        RichText::new(active_edits[0].preview_sql())
-                            .font(font_mono(12.0))
-                            .color(Color32::from_rgb(0x52, 0x41, 0x15)),
+                        RichText::new(preview)
+                            .font(font_mono(11.5))
+                            .color(Color32::from_rgb(0x33, 0x29, 0x0a)),
                     );
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         ui.add_enabled_ui(can_edit, |ui| {
-                            if primary_button(ui, &format!("Commit  {}", shortcut_label("S"))).clicked() {
+                            if primary_button(ui, &format!("Commit  {}", shortcut_label("S")))
+                                .clicked()
+                            {
                                 app.commit_pending_edits(&ctx);
                             }
                         });
                         if secondary_button(ui, "Batalkan").clicked() {
                             app.discard_pending_edits();
                         }
+                        let diff_lbl = if app.show_diff_drawer {
+                            "Tutup Diff"
+                        } else {
+                            "Diff"
+                        };
+                        if secondary_button(ui, diff_lbl).clicked() {
+                            app.show_diff_drawer = !app.show_diff_drawer;
+                        }
                     });
                 });
+            });
+
+        if app.show_diff_drawer {
+            egui::Panel::bottom("pending_diff_drawer")
+                .exact_size(148.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.panel)
+                        .stroke(Stroke::new(bw, p.border))
+                        .inner_margin(Margin::symmetric(16, 10)),
+                )
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("Preview Diff Perubahan (1 Transaksi)")
+                            .font(font_sans_semibold(12.0))
+                            .color(p.text),
+                    );
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for e in &active_edits {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("UPDATE {} [{}={}].{}", e.table, e.pk_column, e.row_pk_value, e.column))
+                                        .font(font_mono_medium(11.5))
+                                        .color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(&e.old_value)
+                                        .font(font_mono(11.5))
+                                        .strikethrough()
+                                        .color(Color32::from_rgb(0x9b, 0x1c, 0x1c)),
+                                );
+                                ui.label(RichText::new("→").color(p.muted));
+                                ui.label(
+                                    RichText::new(&e.new_value)
+                                        .font(font_mono_medium(11.5))
+                                        .color(Color32::from_rgb(0x04, 0x78, 0x57)),
+                                );
+                            });
+                        }
+                        for ins in &active_inserts {
+                            let pairs: Vec<String> =
+                                ins.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                            ui.label(
+                                RichText::new(format!("+ INSERT  {}", pairs.join(", ")))
+                                    .font(font_mono(11.5))
+                                    .color(Color32::from_rgb(0x04, 0x78, 0x57)),
+                            );
+                        }
+                        for (pk_col, pk_val) in &active_deletes {
+                            ui.label(
+                                RichText::new(format!("- DELETE  WHERE {pk_col} = {pk_val}"))
+                                    .font(font_mono(11.5))
+                                    .color(Color32::from_rgb(0x9b, 0x1c, 0x1c)),
+                            );
+                        }
+                    });
+                });
+        }
+    }
+
+    // Right-side Cell Detail Inspector panel (JSON pretty-print + multi-line editor)
+    if app.show_inspector && app.is_live_connection {
+        let can_edit = app.can_edit_active_table();
+        egui::Panel::right("cell_inspector")
+            .exact_size(288.0)
+            .resizable(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(bw, p.border))
+                    .inner_margin(Margin::symmetric(14, 12)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Cell Inspector")
+                            .font(font_sans_semibold(13.0))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link_button(ui, "×").clicked() {
+                            app.show_inspector = false;
+                        }
+                    });
+                });
+                ui.add_space(10.0);
+
+                if let Some((pk, col, val)) = app.inspected_cell.clone() {
+                    ui.label(
+                        RichText::new(format!("{col}  (PK: {pk})"))
+                            .font(font_mono_medium(11.5))
+                            .color(p.secondary),
+                    );
+                    ui.add_space(8.0);
+
+                    let mut draft = val.clone();
+                    let is_json = serde_json::from_str::<serde_json::Value>(&draft).ok();
+                    if let Some(parsed) = &is_json
+                        && (draft.trim_start().starts_with('{')
+                            || draft.trim_start().starts_with('['))
+                    {
+                        ui.label(
+                            RichText::new("JSON terdeteksi (pretty-printed)")
+                                .font(font_sans_medium(10.5))
+                                .color(p.badge_local_fg),
+                        );
+                        draft = serde_json::to_string_pretty(parsed).unwrap_or(draft);
+                    }
+
+                    egui::ScrollArea::vertical()
+                        .max_height((ui.available_height() - 56.0).max(120.0))
+                        .show(ui, |ui| {
+                            let resp = ui.add(
+                                TextEdit::multiline(&mut draft)
+                                    .font(font_mono(11.5))
+                                    .desired_rows(12)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if resp.changed() {
+                                app.inspected_cell = Some((pk.clone(), col.clone(), draft.clone()));
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if secondary_button(ui, "Salin").clicked() {
+                            ctx.copy_text(draft.clone());
+                            app.show_toast("Nilai disalin ke clipboard", false);
+                        }
+                        if can_edit && primary_button(ui, "Terapkan").clicked() {
+                            app.stage_edit(&pk, &col, &draft);
+                            app.show_toast(format!("Perubahan '{col}' masuk staging"), false);
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("Klik sel di tabel untuk melihat atau mengedit detailnya di sini.")
+                            .font(font_sans_medium(12.0))
+                            .color(p.muted),
+                    );
+                }
             });
     }
 
@@ -433,7 +604,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         let tabs = app.open_tabs.clone();
                         for tab in tabs {
                             let active = tab == app.active_table;
-                            let dirty = app.pending_edits.iter().any(|e| e.table == tab);
+                            let dirty = app.is_table_dirty(&tab);
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(116.0, 38.0), Sense::click());
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -649,6 +820,67 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             app.adding_filter = true;
                         }
 
+                        if app.can_edit_active_table() {
+                            if secondary_button(ui, "+ Row").clicked() {
+                                app.start_add_row();
+                            }
+                            if let Some(sel_pk) = app.selected_row_pk.clone() {
+                                let del_lbl = if app.is_row_deleted(&sel_pk) {
+                                    "Batal Hapus"
+                                } else {
+                                    "Hapus Row"
+                                };
+                                if secondary_button(ui, del_lbl).clicked() {
+                                    app.toggle_delete_row(&sel_pk);
+                                }
+                            }
+                        }
+
+                        if app.is_live_connection && !active_cols.is_empty() {
+                            let data_lbl = if app.grid_view_mode == GridViewMode::Data {
+                                "● Data"
+                            } else {
+                                "Data"
+                            };
+                            let struct_lbl = if app.grid_view_mode == GridViewMode::Structure {
+                                "● Structure"
+                            } else {
+                                "Structure"
+                            };
+                            if secondary_button(ui, data_lbl).clicked() {
+                                app.grid_view_mode = GridViewMode::Data;
+                            }
+                            if secondary_button(ui, struct_lbl).clicked() {
+                                app.grid_view_mode = GridViewMode::Structure;
+                            }
+                            if secondary_button(ui, "CSV").clicked() {
+                                let raw_rows: Vec<Vec<String>> =
+                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
+                                ctx.copy_text(fx::format_csv(&active_cols, &raw_rows));
+                                app.show_toast(
+                                    format!("{} baris disalin sebagai CSV", raw_rows.len()),
+                                    false,
+                                );
+                            }
+                            if secondary_button(ui, "JSON").clicked() {
+                                let raw_rows: Vec<Vec<String>> =
+                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
+                                ctx.copy_text(fx::format_json(&active_cols, &raw_rows));
+                                app.show_toast(
+                                    format!("{} baris disalin sebagai JSON", raw_rows.len()),
+                                    false,
+                                );
+                            }
+                            let insp_lbl = if app.show_inspector {
+                                "● Inspector"
+                            } else {
+                                "Inspector"
+                            };
+                            if secondary_button(ui, insp_lbl).clicked() {
+                                app.show_inspector = !app.show_inspector;
+                            }
+                        }
+
                         if let Some(msg) = &app.status_message {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 egui::Frame::NONE
@@ -666,6 +898,50 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         }
                     });
                 });
+
+            // Inline Insert New Row form card
+            if app.adding_row {
+                egui::Frame::NONE
+                    .fill(p.panel)
+                    .stroke(Stroke::new(bw, p.border))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Tambah Baris Baru (staging)")
+                                    .font(font_sans_semibold(12.5))
+                                    .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if primary_button(ui, "Masukkan Staging").clicked() {
+                                    app.stage_insert_row();
+                                }
+                                if secondary_button(ui, "Batal").clicked() {
+                                    app.adding_row = false;
+                                }
+                            });
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 6.0);
+                            for (col_name, draft_val) in &mut app.new_row_draft {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        RichText::new(col_name.as_str())
+                                            .font(font_mono_medium(11.0))
+                                            .color(p.secondary),
+                                    );
+                                    ui.add(
+                                        TextEdit::singleline(draft_val)
+                                            .hint_text("NULL / default")
+                                            .font(font_mono(11.5))
+                                            .desired_width(130.0),
+                                    );
+                                });
+                            }
+                        });
+                    });
+            }
 
             // Hairline divider (or animated indeterminate bar while loading)
             let sep_rect = ui.available_rect_before_wrap();
@@ -727,6 +1003,100 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 return;
             }
 
+            // Structure View (Schema Inspector)
+            if app.grid_view_mode == GridViewMode::Structure {
+                let cols = &active_cols;
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .inner_margin(Margin::symmetric(16, 12))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "Struktur Tabel: {}.{} ({} kolom)",
+                                app.active_schema,
+                                app.active_table,
+                                cols.len()
+                            ))
+                            .font(font_sans_semibold(13.5))
+                            .color(p.text),
+                        );
+                        ui.add_space(10.0);
+                        TableBuilder::new(ui)
+                            .striped(false)
+                            .resizable(true)
+                            .column(Column::initial(48.0).at_least(40.0))
+                            .column(Column::initial(220.0).at_least(120.0))
+                            .column(Column::initial(180.0).at_least(110.0))
+                            .column(Column::initial(90.0).at_least(70.0))
+                            .column(Column::remainder().at_least(90.0))
+                            .header(34.0, |mut header| {
+                                for label in ["#", "Kolom", "Tipe Data", "Key", "Numerik"] {
+                                    header.col(|ui| {
+                                        ui.label(
+                                            RichText::new(label)
+                                                .font(font_sans_semibold(12.0))
+                                                .color(p.text),
+                                        );
+                                        let r = ui.max_rect();
+                                        ui.painter().hline(
+                                            r.x_range(),
+                                            r.bottom(),
+                                            Stroke::new(bw, p.border),
+                                        );
+                                    });
+                                }
+                            })
+                            .body(|body| {
+                                body.rows(34.0, cols.len(), |mut row| {
+                                    let idx = row.index();
+                                    let col = &cols[idx];
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new((idx + 1).to_string())
+                                                .font(font_mono(11.5))
+                                                .color(p.muted),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&col.name)
+                                                .font(font_mono_medium(12.5))
+                                                .color(p.text),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        ui.label(
+                                            RichText::new(&col.data_type)
+                                                .font(font_mono(12.0))
+                                                .color(p.secondary),
+                                        );
+                                    });
+                                    row.col(|ui| {
+                                        if col.is_primary_key {
+                                            fx::draw_value_pill(
+                                                ui,
+                                                "PK",
+                                                p.badge_staging_bg,
+                                                p.badge_staging_fg,
+                                            );
+                                        } else {
+                                            ui.label(RichText::new("—").color(p.muted));
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        let (lbl, bg, fg) = if col.is_numeric {
+                                            ("YES", p.badge_local_bg, p.badge_local_fg)
+                                        } else {
+                                            ("NO", p.panel, p.muted)
+                                        };
+                                        fx::draw_value_pill(ui, lbl, bg, fg);
+                                    });
+                                });
+                            });
+                    });
+                return;
+            }
+
             let cols = active_cols;
             if cols.is_empty() {
                 return;
@@ -741,6 +1111,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             let mut cancel_edit = false;
             let mut copied_toast: Option<String> = None;
             let mut clicked_row_pk: Option<String> = None;
+            let mut clicked_cell: Option<(String, String, String)> = None;
             let can_edit = app.can_edit_active_table();
             let selected_row = app.selected_row_pk.clone();
 
@@ -856,6 +1227,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                             CornerRadius::ZERO,
                                             Color32::from_rgb(0xd9, 0x77, 0x06),
                                         );
+                                    } else if app.is_row_deleted(row_pk) {
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgb(0xff, 0xd6, 0xd6),
+                                        );
                                     } else if is_row_selected {
                                         ui.painter().rect_filled(
                                             fill_rect,
@@ -952,6 +1329,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                                             if resp.clicked() {
                                                 clicked_row_pk = Some(row_pk.clone());
+                                                clicked_cell = Some((
+                                                    row_pk.clone(),
+                                                    col.name.clone(),
+                                                    val.to_string(),
+                                                ));
                                             }
                                             if resp.secondary_clicked() {
                                                 ctx.copy_text(val.to_string());
@@ -991,6 +1373,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
             if let Some(pk) = clicked_row_pk {
                 app.selected_row_pk = Some(pk);
+            }
+            if let Some(cell) = clicked_cell {
+                app.inspected_cell = Some(cell);
             }
             if let Some(msg) = copied_toast {
                 app.show_toast(msg, false);

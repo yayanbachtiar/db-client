@@ -83,6 +83,12 @@ pub enum Screen {
     Connections,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridViewMode {
+    Data,
+    Structure,
+}
+
 #[derive(Clone, Debug)]
 pub enum ConnFeedback {
     Info(String),
@@ -185,6 +191,9 @@ impl ConnectionForm {
 
 pub struct DbClientApp {
     pub screen: Screen,
+    pub grid_view_mode: GridViewMode,
+    pub show_inspector: bool,
+    pub inspected_cell: Option<(String, String, String)>,
     pub connections: Vec<ConnectionConfig>,
     pub active_connection_id: String,
     pub active_driver: Option<ActiveDriver>,
@@ -214,6 +223,11 @@ pub struct DbClientApp {
     pub sort_desc: bool,
     pub page: usize,
     pub pending_edits: Vec<PendingEdit>,
+    pub pending_deletes: Vec<(String, String, String)>, // (table, pk_col, pk_val)
+    pub pending_inserts: Vec<(String, Vec<(String, String)>)>, // (table, [(col, val)])
+    pub adding_row: bool,
+    pub new_row_draft: Vec<(String, String)>,
+    pub show_diff_drawer: bool,
     pub editing_cell: Option<(String, String, String)>,
     pub selected_row_pk: Option<String>,
     pub status_message: Option<String>,
@@ -237,6 +251,8 @@ pub struct DbClientApp {
 
     // Connections screen state
     pub conn_form: ConnectionForm,
+    pub conn_url_input: String,
+    pub editing_conn_id: Option<String>,
     pub conn_feedback: Option<ConnFeedback>,
     pub conn_busy: bool,
 
@@ -263,6 +279,9 @@ impl DbClientApp {
 
         Self {
             screen: start_screen,
+            grid_view_mode: GridViewMode::Data,
+            show_inspector: false,
+            inspected_cell: None,
             connections: saved,
             active_connection_id,
             active_driver: None,
@@ -291,6 +310,11 @@ impl DbClientApp {
             sort_desc: false,
             page: 1,
             pending_edits: Vec::new(),
+            pending_deletes: Vec::new(),
+            pending_inserts: Vec::new(),
+            adding_row: false,
+            new_row_draft: Vec::new(),
+            show_diff_drawer: false,
             editing_cell: None,
             selected_row_pk: None,
             status_message: None,
@@ -322,6 +346,8 @@ impl DbClientApp {
                 .map(|sql| QueryHistoryItem { sql })
                 .collect(),
             conn_form: ConnectionForm::default(),
+            conn_url_input: String::new(),
+            editing_conn_id: None,
             conn_feedback: None,
             conn_busy: false,
             runtime,
@@ -390,7 +416,10 @@ impl DbClientApp {
     }
 
     pub fn start_save_and_connect(&mut self, ctx: Context) {
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = self
+            .editing_conn_id
+            .clone()
+            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         let config = match self.conn_form.to_config(id) {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -408,16 +437,55 @@ impl DbClientApp {
             return;
         }
 
-        // Persist connection metadata in app data dir.
+        // Persist connection metadata in app data dir (replace if editing existing).
         let mut next_conns = self.connections.clone();
-        next_conns.push(config.clone());
+        if let Some(pos) = next_conns.iter().position(|c| c.id == config.id) {
+            next_conns[pos] = config.clone();
+        } else {
+            next_conns.push(config.clone());
+        }
         if let Err(err) = store::save_connections(&next_conns) {
             self.conn_feedback = Some(ConnFeedback::Error(err.to_string()));
             return;
         }
         self.connections = next_conns;
+        self.editing_conn_id = None;
 
         self.start_connect_with_password(config, password, ctx);
+    }
+
+    pub fn load_connection_to_form(&mut self, conn: &ConnectionConfig) {
+        self.editing_conn_id = Some(conn.id.clone());
+        self.conn_form = ConnectionForm {
+            kind: conn.kind,
+            name: conn.name.clone(),
+            host: conn.host.clone(),
+            port: conn.port.to_string(),
+            database: conn.database.clone(),
+            username: conn.username.clone(),
+            password: String::new(),
+            environment: conn.environment,
+        };
+        self.conn_feedback = Some(ConnFeedback::Info(format!(
+            "Mengedit '{}' (kosongkan password jika tidak diubah)",
+            conn.name
+        )));
+    }
+
+    pub fn delete_saved_connection(&mut self, id: &str) {
+        self.connections.retain(|c| c.id != id);
+        let _ = store::save_connections(&self.connections);
+        if self.editing_conn_id.as_deref() == Some(id) {
+            self.editing_conn_id = None;
+        }
+        if self.active_connection_id == id {
+            self.active_connection_id = self
+                .connections
+                .first()
+                .map(|c| c.id.clone())
+                .unwrap_or_default();
+        }
+        self.show_toast("Koneksi tersimpan dihapus", false);
     }
 
     pub fn start_connect_saved(&mut self, config: ConnectionConfig, ctx: Context) {
@@ -552,6 +620,10 @@ impl DbClientApp {
                     self.tables_error = None;
                     self.tables = tbls;
                     self.pending_edits.clear();
+                    self.pending_deletes.clear();
+                    self.pending_inserts.clear();
+                    self.adding_row = false;
+                    self.show_diff_drawer = false;
                     self.editing_cell = None;
                     self.open_tabs.clear();
                     if let Some(first) = self.tables.first().cloned() {
@@ -588,6 +660,10 @@ impl DbClientApp {
                 }
                 AsyncEvent::ChangesCommitted(Ok(res)) => {
                     self.pending_edits.retain(|e| e.table != self.active_table);
+                    self.pending_deletes.retain(|(t, _, _)| t != &self.active_table);
+                    self.pending_inserts.retain(|(t, _)| t != &self.active_table);
+                    self.adding_row = false;
+                    self.show_diff_drawer = false;
                     self.editing_cell = None;
                     self.page_error = None;
                     let msg = format!("{} baris diperbarui dalam 1 transaksi", res.affected_rows);
@@ -658,6 +734,9 @@ impl DbClientApp {
         self.page = 1;
         self.editing_cell = None;
         self.selected_row_pk = None;
+        self.inspected_cell = None;
+        self.adding_row = false;
+        self.show_diff_drawer = false;
         self.adding_filter = false;
         self.sort_column = None;
         self.sort_desc = false;
@@ -717,6 +796,90 @@ impl DbClientApp {
             .collect()
     }
 
+    pub fn current_table_deletes(&self) -> Vec<(String, String)> {
+        self.pending_deletes
+            .iter()
+            .filter(|(t, _, _)| t == &self.active_table)
+            .map(|(_, pk_col, pk_val)| (pk_col.clone(), pk_val.clone()))
+            .collect()
+    }
+
+    pub fn current_table_inserts(&self) -> Vec<Vec<(String, String)>> {
+        self.pending_inserts
+            .iter()
+            .filter(|(t, _)| t == &self.active_table)
+            .map(|(_, vals)| vals.clone())
+            .collect()
+    }
+
+    pub fn total_pending_for_active(&self) -> usize {
+        self.current_table_edits().len()
+            + self.current_table_deletes().len()
+            + self.current_table_inserts().len()
+    }
+
+    pub fn is_table_dirty(&self, table: &str) -> bool {
+        self.pending_edits.iter().any(|e| e.table == table)
+            || self.pending_deletes.iter().any(|(t, _, _)| t == table)
+            || self.pending_inserts.iter().any(|(t, _)| t == table)
+    }
+
+    pub fn is_row_deleted(&self, row_pk: &str) -> bool {
+        self.pending_deletes
+            .iter()
+            .any(|(t, _, pk)| t == &self.active_table && pk == row_pk)
+    }
+
+    pub fn toggle_delete_row(&mut self, row_pk: &str) {
+        if !self.can_edit_active_table() {
+            return;
+        }
+        let cols = self.active_columns();
+        let Some(pk_col) = cols.iter().find(|c| c.is_primary_key).map(|c| c.name.clone()) else {
+            return;
+        };
+        if let Some(pos) = self
+            .pending_deletes
+            .iter()
+            .position(|(t, _, pk)| t == &self.active_table && pk == row_pk)
+        {
+            self.pending_deletes.remove(pos);
+        } else {
+            self.pending_deletes
+                .push((self.active_table.clone(), pk_col, row_pk.to_string()));
+        }
+    }
+
+    pub fn start_add_row(&mut self) {
+        if !self.can_edit_active_table() {
+            return;
+        }
+        let cols = self.active_columns();
+        self.new_row_draft = cols
+            .into_iter()
+            .map(|c| (c.name, String::new()))
+            .collect();
+        self.adding_row = true;
+    }
+
+    pub fn stage_insert_row(&mut self) {
+        let non_empty: Vec<(String, String)> = self
+            .new_row_draft
+            .iter()
+            .filter(|(_, v)| !v.trim().is_empty())
+            .cloned()
+            .collect();
+        if non_empty.is_empty() {
+            self.show_toast("Isi minimal 1 kolom untuk menambah baris", true);
+            return;
+        }
+        self.pending_inserts
+            .push((self.active_table.clone(), non_empty));
+        self.adding_row = false;
+        self.new_row_draft.clear();
+        self.show_toast("Baris baru masuk ke staging", false);
+    }
+
     pub fn has_pending_edit(&self, row_pk: &str, col: &str) -> bool {
         self.pending_edits
             .iter()
@@ -759,6 +922,10 @@ impl DbClientApp {
 
     pub fn discard_pending_edits(&mut self) {
         self.pending_edits.retain(|e| e.table != self.active_table);
+        self.pending_deletes.retain(|(t, _, _)| t != &self.active_table);
+        self.pending_inserts.retain(|(t, _)| t != &self.active_table);
+        self.adding_row = false;
+        self.show_diff_drawer = false;
         self.editing_cell = None;
     }
 
@@ -768,7 +935,9 @@ impl DbClientApp {
             return;
         }
         let edits = self.current_table_edits();
-        if edits.is_empty() {
+        let deletes = self.current_table_deletes();
+        let inserts = self.current_table_inserts();
+        if edits.is_empty() && deletes.is_empty() && inserts.is_empty() {
             return;
         }
 
@@ -776,12 +945,43 @@ impl DbClientApp {
             && self.is_live_connection
         {
             let cols = self.active_columns();
-            let changes = group_edits_to_row_changes(
+            let mut changes = group_edits_to_row_changes(
                 &self.active_schema,
                 &self.active_table,
                 &cols,
                 &edits,
             );
+            for (pk_col, pk_val) in deletes {
+                let pk_is_num = cols
+                    .iter()
+                    .find(|c| c.name == pk_col)
+                    .is_some_and(|c| c.is_numeric);
+                changes.push(RowChange::Delete {
+                    schema: self.active_schema.clone(),
+                    table: self.active_table.clone(),
+                    primary_key: vec![(
+                        pk_col,
+                        parse_edit_value(&pk_val, pk_is_num || pk_val.parse::<i64>().is_ok()),
+                    )],
+                });
+            }
+            for vals in inserts {
+                let values = vals
+                    .into_iter()
+                    .map(|(col_name, raw)| {
+                        let is_num = cols
+                            .iter()
+                            .find(|c| c.name == col_name)
+                            .is_some_and(|c| c.is_numeric);
+                        (col_name, parse_edit_value(&raw, is_num))
+                    })
+                    .collect();
+                changes.push(RowChange::Insert {
+                    schema: self.active_schema.clone(),
+                    table: self.active_table.clone(),
+                    values,
+                });
+            }
             let tx = self.event_tx.clone();
             let ctx = ctx.clone();
             self.runtime.spawn(async move {
@@ -864,10 +1064,12 @@ impl DbClientApp {
     }
 
     pub fn run_sql_editor(&mut self, ctx: &Context) {
-        let (tab_id, sql_raw) = {
-            let tab = self.active_sql_tab();
-            (tab.id, tab.sql.clone())
-        };
+        let sql_raw = self.active_sql_tab().sql.clone();
+        self.run_sql_text(ctx, sql_raw);
+    }
+
+    pub fn run_sql_text(&mut self, ctx: &Context, sql_raw: String) {
+        let tab_id = self.active_sql_tab().id;
         let compact = sql_raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if compact.is_empty() {
             return;

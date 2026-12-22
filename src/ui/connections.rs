@@ -72,10 +72,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     Color32::from_rgb(0xf4, 0xf7, 0xff),
                     hover_t * 0.75,
                 );
+                let mut edit_conn = None;
+                let mut delete_conn_id = None;
                 let frame = egui::Frame::NONE
                     .fill(bg_c)
-                    .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, border_c))
-                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(if selected { 1.8 } else { bw }, border_c))
+                    .corner_radius(CornerRadius::same(if neo { 4 } else { 6 }))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -107,6 +109,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 env_badge(ui, conn.environment);
                             });
                         });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if link_button(ui, "Edit").clicked() {
+                                edit_conn = Some(conn.clone());
+                            }
+                            if link_button(ui, "Hapus").clicked() {
+                                delete_conn_id = Some(conn.id.clone());
+                            }
+                        });
                     });
                 let card_resp = frame
                     .response
@@ -114,7 +125,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
                 ui.ctx()
                     .memory_mut(|m| m.data.insert_temp(card_id, card_resp.hovered()));
-                if !app.conn_busy && card_resp.clicked() {
+                if let Some(c) = edit_conn {
+                    app.load_connection_to_form(&c);
+                } else if let Some(id) = delete_conn_id {
+                    app.delete_saved_connection(&id);
+                } else if !app.conn_busy && card_resp.clicked() {
                     app.start_connect_saved(conn, ctx.clone());
                 }
                 ui.add_space(8.0);
@@ -133,12 +148,52 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     Vec2::new(520.0, ui.available_height()),
                     Layout::top_down(Align::LEFT),
                     |ui| {
+                        let title = if app.editing_conn_id.is_some() {
+                            format!("Edit koneksi {}", app.conn_form.kind.label())
+                        } else {
+                            format!("Koneksi {} baru", app.conn_form.kind.label())
+                        };
                         ui.label(
-                            RichText::new(format!("Koneksi {} baru", app.conn_form.kind.label()))
+                            RichText::new(title)
                                 .font(font_sans_semibold(22.0))
                                 .color(p.text),
                         );
-                        ui.add_space(16.0);
+                        ui.add_space(12.0);
+
+                        // Paste connection URL quick-fill (postgres:// or mysql://)
+                        form_label(ui, "Import dari URL (opsional)");
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                TextEdit::singleline(&mut app.conn_url_input)
+                                    .hint_text("postgres://user:pass@localhost:5432/dbname")
+                                    .font(font_mono(11.5))
+                                    .desired_width(405.0)
+                                    .margin(Margin::symmetric(10, 6)),
+                            );
+                            if secondary_button(ui, "Isi").clicked() {
+                                if let Some((kind, host, port, db, user, pass)) =
+                                    fx::parse_connection_url(&app.conn_url_input)
+                                {
+                                    app.conn_form.kind = kind;
+                                    app.conn_form.host = host;
+                                    app.conn_form.port = port.to_string();
+                                    app.conn_form.database = db.clone();
+                                    if app.conn_form.name.trim().is_empty() && !db.is_empty() {
+                                        app.conn_form.name = db;
+                                    }
+                                    app.conn_form.username = user;
+                                    app.conn_form.password = pass;
+                                    app.conn_url_input.clear();
+                                    app.show_toast("URL berhasil diparsing ke form!", false);
+                                } else {
+                                    app.show_toast(
+                                        "Format URL harus postgres:// atau mysql://",
+                                        true,
+                                    );
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
 
                         form_label(ui, "Database Engine");
                         ui.add_space(2.0);

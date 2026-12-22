@@ -204,6 +204,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     if primary_button_busy(ui, &label, is_running).clicked() && !is_running {
                         app.run_sql_editor(&ctx);
                     }
+                    if secondary_button(ui, "Format").clicked() {
+                        let formatted = fx::format_sql(&app.active_sql_tab().sql);
+                        app.active_sql_tab_mut().sql = formatted;
+                        app.show_toast("SQL diformat", false);
+                    }
                     theme_toggle_button(ui);
                     if secondary_button(ui, &shortcut_label("K")).clicked() {
                         app.toggle_palette();
@@ -553,6 +558,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .color(p.secondary),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let badge_bg = if exec_ms == 0 {
                                 Color32::from_rgb(0xed, 0xf0, 0xf5)
                             } else if exec_ms < 100 {
@@ -590,6 +596,22 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                             .color(badge_fg),
                                     );
                                 });
+                            if !rows.is_empty() {
+                                if link_button(ui, "JSON").clicked() {
+                                    ctx.copy_text(fx::format_json(&cols, &rows));
+                                    app.show_toast(
+                                        format!("{} baris disalin sebagai JSON", rows.len()),
+                                        false,
+                                    );
+                                }
+                                if link_button(ui, "CSV").clicked() {
+                                    ctx.copy_text(fx::format_csv(&cols, &rows));
+                                    app.show_toast(
+                                        format!("{} baris disalin sebagai CSV", rows.len()),
+                                        false,
+                                    );
+                                }
+                            }
                         });
                     });
                 });

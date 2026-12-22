@@ -606,3 +606,119 @@ pub fn show_toast(
     ctx.request_repaint_after(std::time::Duration::from_millis(16));
     false
 }
+
+/// Formats rows and columns as RFC-4180 CSV text.
+pub fn format_csv(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -> String {
+    fn escape_csv(val: &str) -> String {
+        if val.contains([',', '"', '\n', '\r']) {
+            format!("\"{}\"", val.replace('"', "\"\""))
+        } else {
+            val.to_string()
+        }
+    }
+    let mut out = columns
+        .iter()
+        .map(|c| escape_csv(&c.name))
+        .collect::<Vec<_>>()
+        .join(",");
+    out.push('\n');
+    for row in rows {
+        let line = row
+            .iter()
+            .map(|v| escape_csv(v))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats rows and columns as pretty-printed JSON array text.
+pub fn format_json(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -> String {
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            let mut map = serde_json::Map::new();
+            for (idx, col) in columns.iter().enumerate() {
+                let raw = row.get(idx).map(String::as_str).unwrap_or("");
+                let val = if raw == "NULL" {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::Value::String(raw.to_string())
+                };
+                map.insert(col.name.clone(), val);
+            }
+            serde_json::Value::Object(map)
+        })
+        .collect();
+    serde_json::to_string_pretty(&items).unwrap_or_else(|_| "[]".into())
+}
+
+/// Formats a SQL string with clean keyword line breaks & uppercase keywords.
+pub fn format_sql(sql: &str) -> String {
+    let clauses = [
+        "SELECT", "FROM", "WHERE", "LEFT JOIN", "RIGHT JOIN", "INNER JOIN", "JOIN", "GROUP BY",
+        "ORDER BY", "HAVING", "LIMIT", "OFFSET", "VALUES", "SET", "AND", "OR",
+    ];
+    let mut text = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    for kw in clauses {
+        let upper_needle = format!(" {kw} ");
+        let lower_needle = format!(" {} ", kw.to_lowercase());
+        if text.contains(&lower_needle) {
+            text = text.replace(&lower_needle, &upper_needle);
+        }
+        if kw == "AND" || kw == "OR" {
+            text = text.replace(&upper_needle, &format!("\n  {kw} "));
+        } else {
+            text = text.replace(&upper_needle, &format!("\n{kw} "));
+        }
+    }
+    if text.to_lowercase().starts_with("select ") {
+        text = format!("SELECT{}", &text[6..]);
+    }
+    text
+}
+
+/// Parses a `postgres://` or `mysql://` connection URL into `(kind, host, port, db, user, pass)`.
+pub fn parse_connection_url(
+    raw: &str,
+) -> Option<(crate::driver::DbKind, String, u16, String, String, String)> {
+    let trimmed = raw.trim();
+    let (kind, rest) = if let Some(r) = trimmed
+        .strip_prefix("postgres://")
+        .or_else(|| trimmed.strip_prefix("postgresql://"))
+    {
+        (crate::driver::DbKind::Postgres, r)
+    } else if let Some(r) = trimmed.strip_prefix("mysql://") {
+        (crate::driver::DbKind::Mysql, r)
+    } else {
+        return None;
+    };
+
+    let (authority, path_part) = rest.split_once('/').unwrap_or((rest, ""));
+    let database = path_part.split('?').next().unwrap_or("").to_string();
+
+    let (userinfo, hostport) = authority
+        .rsplit_once('@')
+        .map_or(("", authority), |(u, h)| (u, h));
+    let (username, password) = if userinfo.is_empty() {
+        (kind.default_username().to_string(), String::new())
+    } else if let Some((u, pw)) = userinfo.split_once(':') {
+        (u.to_string(), pw.to_string())
+    } else {
+        (userinfo.to_string(), String::new())
+    };
+
+    let (host, port) = if let Some((h, p_str)) = hostport.rsplit_once(':') {
+        let port = p_str.parse::<u16>().unwrap_or(kind.default_port());
+        (h.to_string(), port)
+    } else {
+        (hostport.to_string(), kind.default_port())
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+    Some((kind, host, port, database, username, password))
+}
