@@ -90,6 +90,7 @@ mod tests {
         let sample = vec![ConnectionConfig {
             id: "c1".into(),
             name: "toko_lokal".into(),
+            kind: crate::driver::DbKind::Postgres,
             host: "localhost".into(),
             port: 5432,
             database: "toko_db".into(),

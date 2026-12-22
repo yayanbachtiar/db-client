@@ -1,7 +1,7 @@
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, TextEdit, Vec2};
 
 use crate::app::{ConnFeedback, DbClientApp, Screen};
-use crate::driver::Environment;
+use crate::driver::{DbKind, Environment};
 use crate::theme::{
     PALETTE, env_badge, font_mono, font_sans_medium, font_sans_semibold, link_button,
     primary_button, secondary_button,
@@ -49,11 +49,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&conn.name)
-                                    .font(font_sans_medium(13.0))
-                                    .color(PALETTE.text),
-                            );
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&conn.name)
+                                        .font(font_sans_medium(13.0))
+                                        .color(PALETTE.text),
+                                );
+                                ui.label(
+                                    RichText::new(conn.kind.label())
+                                        .font(font_sans_medium(11.0))
+                                        .color(PALETTE.muted),
+                                );
+                            });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 env_badge(ui, conn.environment);
                             });
@@ -77,17 +84,42 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         .frame(egui::Frame::NONE.fill(PALETTE.bg))
         .show(ui, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(86.0);
+                ui.add_space(70.0);
                 ui.allocate_ui_with_layout(
                     Vec2::new(520.0, ui.available_height()),
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         ui.label(
-                            RichText::new("Koneksi PostgreSQL baru")
+                            RichText::new(format!("Koneksi {} baru", app.conn_form.kind.label()))
                                 .font(font_sans_semibold(22.0))
                                 .color(PALETTE.text),
                         );
-                        ui.add_space(20.0);
+                        ui.add_space(16.0);
+
+                        form_label(ui, "Database Engine");
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 20.0;
+                            let prev_kind = app.conn_form.kind;
+                            ui.radio_value(
+                                &mut app.conn_form.kind,
+                                DbKind::Postgres,
+                                "PostgreSQL",
+                            );
+                            ui.radio_value(&mut app.conn_form.kind, DbKind::Mysql, "MySQL");
+                            if app.conn_form.kind != prev_kind {
+                                if app.conn_form.port.trim() == prev_kind.default_port().to_string()
+                                {
+                                    app.conn_form.port =
+                                        app.conn_form.kind.default_port().to_string();
+                                }
+                                if app.conn_form.username.trim() == prev_kind.default_username() {
+                                    app.conn_form.username =
+                                        app.conn_form.kind.default_username().to_string();
+                                }
+                            }
+                        });
+                        ui.add_space(14.0);
 
                         form_label(ui, "Nama");
                         ui.add(
@@ -204,11 +236,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    ui.label(
-                                        RichText::new(text)
-                                            .font(font_sans_medium(12.0))
-                                            .color(fg),
-                                    );
+                                    if app.conn_busy && matches!(feedback, ConnFeedback::Info(_)) {
+                                        crate::theme::spinner_label(ui, text, fg);
+                                    } else {
+                                        ui.label(
+                                            RichText::new(text)
+                                                .font(font_sans_medium(12.0))
+                                                .color(fg),
+                                        );
+                                    }
                                 });
                         }
 

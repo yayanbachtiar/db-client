@@ -376,6 +376,7 @@ mod tests {
         ConnectionConfig {
             id: "test".into(),
             name: "test_db".into(),
+            kind: crate::driver::DbKind::Postgres,
             host: "localhost".into(),
             port: 5432,
             database: "postgres".into(),

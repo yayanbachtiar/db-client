@@ -26,12 +26,45 @@ impl Environment {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DbKind {
+    #[default]
+    Postgres,
+    Mysql,
+}
+
+impl DbKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::Mysql => "MySQL",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Postgres => 5432,
+            Self::Mysql => 3306,
+        }
+    }
+
+    pub fn default_username(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "root",
+        }
+    }
+}
+
 /// Connection metadata persisted in the app data directory.
 /// Passwords live exclusively in the OS keychain and are never stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub id: String,
     pub name: String,
+    #[serde(default)]
+    pub kind: DbKind,
     pub host: String,
     pub port: u16,
     pub database: String,
@@ -143,6 +176,19 @@ pub fn quote_ident(identifier: &str) -> String {
     format!("\"{}\"", identifier.replace('"', "\"\""))
 }
 
+/// Quotes a MySQL identifier safely using backticks and doubling embedded backticks.
+pub fn quote_ident_mysql(identifier: &str) -> String {
+    format!("`{}`", identifier.replace('`', "``"))
+}
+
+/// Quotes an identifier according to the database engine's syntax.
+pub fn quote_ident_for(kind: DbKind, identifier: &str) -> String {
+    match kind {
+        DbKind::Postgres => quote_ident(identifier),
+        DbKind::Mysql => quote_ident_mysql(identifier),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,10 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn quote_ident_mysql_escapes_backticks() {
+        assert_eq!(quote_ident_mysql("orders"), "`orders`");
+        assert_eq!(quote_ident_mysql("weird`name"), "`weird``name`");
+        assert_eq!(quote_ident_for(DbKind::Mysql, "orders"), "`orders`");
+        assert_eq!(quote_ident_for(DbKind::Postgres, "orders"), "\"orders\"");
+    }
+
+    #[test]
     fn connection_config_has_no_password_field_in_json() {
         let cfg = ConnectionConfig {
             id: "1".into(),
             name: "toko_lokal".into(),
+            kind: DbKind::Postgres,
             host: "localhost".into(),
             port: 5432,
             database: "toko".into(),
@@ -173,5 +228,20 @@ mod tests {
         };
         let json = serde_json::to_value(&cfg).expect("serialize config");
         assert!(json.get("password").is_none());
+    }
+
+    #[test]
+    fn connection_config_defaults_missing_kind_to_postgres() {
+        let raw = r#"{
+            "id": "legacy",
+            "name": "old_pg",
+            "host": "localhost",
+            "port": 5432,
+            "database": "toko",
+            "username": "postgres",
+            "environment": "local"
+        }"#;
+        let cfg: ConnectionConfig = serde_json::from_str(raw).expect("deserialize legacy config");
+        assert_eq!(cfg.kind, DbKind::Postgres);
     }
 }

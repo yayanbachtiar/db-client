@@ -6,8 +6,9 @@ use egui_extras::{Column, TableBuilder};
 use crate::app::{DbClientApp, Screen};
 use crate::mock::{FilterChip, FilterOp, PendingEdit};
 use crate::theme::{
-    PALETTE, env_badge, font_mono, font_mono_medium, font_sans_medium, font_sans_semibold,
-    link_button, primary_button, secondary_button, shortcut_label,
+    PALETTE, animate_tab_underline, env_badge, font_mono, font_mono_medium, font_sans_medium,
+    font_sans_semibold, link_button, primary_button, secondary_button, shortcut_label,
+    spinner_label,
 };
 
 const PAGE_SIZE: usize = 10;
@@ -46,7 +47,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         .color(PALETTE.text),
                 );
                 ui.label(
-                    RichText::new(format!("PostgreSQL · {}:{}", conn.host, conn.port))
+                    RichText::new(format!("{} · {}:{}", conn.kind.label(), conn.host, conn.port))
                         .font(font_sans_medium(12.0))
                         .color(PALETTE.secondary),
                 );
@@ -97,11 +98,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             ui.add_space(10.0);
 
             if app.tables_loading {
-                ui.label(
-                    RichText::new("Memuat schema & tabel...")
-                        .font(font_sans_medium(12.0))
-                        .color(PALETTE.secondary),
-                );
+                spinner_label(ui, "Memuat schema & tabel...", PALETTE.secondary);
             } else if let Some(err) = &app.tables_error {
                 ui.label(
                     RichText::new(err)
@@ -132,13 +129,23 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             let (rect, resp) =
                                 ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::click());
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                egui::Id::unique(("tbl_hover", &schema, &tbl.name)),
+                                resp.hovered() && !active,
+                                0.12,
+                            );
 
                             if active {
                                 ui.painter()
                                     .rect_filled(rect, CornerRadius::same(6), PALETTE.accent);
-                            } else if resp.hovered() {
-                                ui.painter()
-                                    .rect_filled(rect, CornerRadius::same(6), PALETTE.hover);
+                            } else if hover_t > 0.01 {
+                                let c = PALETTE.hover;
+                                let alpha = (hover_t * 255.0) as u8;
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(6),
+                                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha),
+                                );
                             }
 
                             let name_color = if active {
@@ -296,12 +303,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             });
         });
 
-    // Pending changes bar (only shown when active table has staged edits)
+    // Pending changes bar (smooth slide-in when active table has staged edits)
     let active_edits: Vec<PendingEdit> = app.current_table_edits();
-    if !active_edits.is_empty() {
+    let bar_t = ui.ctx().animate_bool_with_time(
+        Id::unique("pending_bar_visible"),
+        !active_edits.is_empty(),
+        0.18,
+    );
+    if !active_edits.is_empty() && bar_t > 0.01 {
         let can_edit = app.can_edit_active_table();
+        let bar_h = 52.0 * bar_t;
         egui::Panel::bottom("pending_changes_bar")
-            .exact_size(52.0)
+            .exact_size(bar_h)
             .frame(
                 egui::Frame::NONE
                     .fill(PALETTE.pending_bar)
@@ -344,8 +357,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(PALETTE.bg))
         .show(ui, |ui| {
-            // Table tabs strip (full-width bottom hairline)
+            // Table tabs strip (full-width bottom hairline + sliding active underline)
             let tabs_w = ui.available_width();
+            let mut active_tab_rect: Option<egui::Rect> = None;
             egui::Frame::NONE
                 .fill(PALETTE.bg)
                 .inner_margin(Margin::symmetric(8, 0))
@@ -377,12 +391,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 fg,
                             );
                             if active {
-                                let underline = egui::Rect::from_min_max(
-                                    egui::pos2(rect.left(), rect.bottom() - 2.0),
-                                    rect.right_bottom(),
-                                );
-                                ui.painter()
-                                    .rect_filled(underline, CornerRadius::ZERO, PALETTE.accent);
+                                active_tab_rect = Some(rect);
                             }
                             if resp.clicked() {
                                 app.select_table(&tab);
@@ -395,6 +404,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         y,
                         Stroke::new(1.0, PALETTE.border),
                     );
+                    if let Some(rect) = active_tab_rect {
+                        animate_tab_underline(ui, "grid_tab_underline", rect.left(), rect.width(), y);
+                    }
                 });
 
             // Filter chips bar
@@ -567,11 +579,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 ui.add_space(16.0);
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
-                    ui.label(
-                        RichText::new("Memuat data dari server...")
-                            .font(font_sans_medium(12.5))
-                            .color(PALETTE.secondary),
-                    );
+                    spinner_label(ui, "Memuat data dari server...", PALETTE.secondary);
                 });
                 return;
             }

@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::Value;
+use sqlx::mysql::MySqlRow;
 use sqlx::postgres::{PgRow, PgValueRef};
 use sqlx::types::Json;
 use sqlx::{Column, Row, TypeInfo, ValueRef};
@@ -16,6 +17,117 @@ pub fn decode_pg_row(row: &PgRow) -> Vec<Value> {
         out.push(decode_pg_cell(row, idx));
     }
     out
+}
+
+/// Decodes every column in a MySQL row into `serde_json::Value`.
+pub fn decode_mysql_row(row: &MySqlRow) -> Vec<Value> {
+    let col_count = row.columns().len();
+    let mut out = Vec::with_capacity(col_count);
+    for idx in 0..col_count {
+        out.push(decode_mysql_cell(row, idx));
+    }
+    out
+}
+
+/// Decodes a single cell from a MySQL row based on its SQL type name.
+pub fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> Value {
+    let Ok(raw) = row.try_get_raw(idx) else {
+        return Value::Null;
+    };
+    if raw.is_null() {
+        return Value::Null;
+    }
+
+    let type_name = row.column(idx).type_info().name();
+    match type_name {
+        "BOOLEAN" => row
+            .try_get::<bool, _>(idx)
+            .map(Value::Bool)
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "TINYINT" => row
+            .try_get::<i8, _>(idx)
+            .map(|n| Value::Number(i64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "TINYINT UNSIGNED" => row
+            .try_get::<u8, _>(idx)
+            .map(|n| Value::Number(u64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "SMALLINT" => row
+            .try_get::<i16, _>(idx)
+            .map(|n| Value::Number(i64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "SMALLINT UNSIGNED" => row
+            .try_get::<u16, _>(idx)
+            .map(|n| Value::Number(u64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "MEDIUMINT" | "INT" => row
+            .try_get::<i32, _>(idx)
+            .map(|n| Value::Number(i64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "MEDIUMINT UNSIGNED" | "INT UNSIGNED" => row
+            .try_get::<u32, _>(idx)
+            .map(|n| Value::Number(u64::from(n).into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "BIGINT" => row
+            .try_get::<i64, _>(idx)
+            .map(|n| Value::Number(n.into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "BIGINT UNSIGNED" => row
+            .try_get::<u64, _>(idx)
+            .map(|n| Value::Number(n.into()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "FLOAT" => row
+            .try_get::<f32, _>(idx)
+            .map(|n| decode_float(f64::from(n)))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "DOUBLE" => row
+            .try_get::<f64, _>(idx)
+            .map(decode_float)
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "DECIMAL" | "NEWDECIMAL" => row
+            .try_get::<String, _>(idx)
+            .map(|s| decode_numeric_text(&s))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "JSON" => row
+            .try_get::<Json<Value>, _>(idx)
+            .map(|j| j.0)
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "TIMESTAMP" => row
+            .try_get::<DateTime<Utc>, _>(idx)
+            .map(|dt| decode_timestamptz(&dt))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "DATETIME" => row
+            .try_get::<NaiveDateTime, _>(idx)
+            .map(|dt| Value::String(dt.format("%Y-%m-%d %H:%M:%S%.f").to_string()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "DATE" => row
+            .try_get::<NaiveDate, _>(idx)
+            .map(|d| Value::String(d.to_string()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "TIME" => row
+            .try_get::<NaiveTime, _>(idx)
+            .map(|t| Value::String(t.to_string()))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "VARCHAR" | "CHAR" | "TEXT" | "TINYTEXT" | "MEDIUMTEXT" | "LONGTEXT" | "ENUM" | "SET" => {
+            row.try_get::<String, _>(idx)
+                .map(Value::String)
+                .unwrap_or_else(|_| decode_mysql_fallback(row, idx))
+        }
+        _ => decode_mysql_fallback(row, idx),
+    }
+}
+
+fn decode_mysql_fallback(row: &MySqlRow, idx: usize) -> Value {
+    if let Ok(s) = row.try_get::<String, _>(idx) {
+        return Value::String(s);
+    }
+    if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+        if let Ok(s) = String::from_utf8(bytes.clone()) {
+            return Value::String(s);
+        }
+        return Value::String(format!("<binary {} bytes>", bytes.len()));
+    }
+    Value::Null
 }
 
 /// Decodes a single cell from `row` at `idx` based on its PostgreSQL type name.

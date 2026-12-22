@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use crate::driver::{RowChange, TablePageRequest, quote_ident};
+use crate::driver::{DbKind, RowChange, TablePageRequest, quote_ident_for};
 use crate::error::AppError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,6 +19,13 @@ pub struct BuiltStatement {
     pub expects_single_row: bool,
 }
 
+fn placeholder(kind: DbKind, index: usize) -> String {
+    match kind {
+        DbKind::Postgres => format!("${index}"),
+        DbKind::Mysql => "?".to_string(),
+    }
+}
+
 /// Formats a JSON value purely for human-readable SQL preview (never executed directly).
 pub fn format_preview_value(value: &Value) -> String {
     match value {
@@ -30,9 +37,17 @@ pub fn format_preview_value(value: &Value) -> String {
     }
 }
 
-/// Builds a parameterized UPDATE, DELETE, or INSERT statement from a `RowChange`.
-/// Rejects UPDATE/DELETE on tables without a primary key (`AppError::MissingPrimaryKey`).
+/// Builds a parameterized PostgreSQL UPDATE, DELETE, or INSERT statement.
 pub fn build_change_statement(change: &RowChange) -> Result<BuiltStatement, AppError> {
+    build_change_statement_for(DbKind::Postgres, change)
+}
+
+/// Builds a parameterized UPDATE, DELETE, or INSERT statement for the specified database engine.
+/// Rejects UPDATE/DELETE on tables without a primary key (`AppError::MissingPrimaryKey`).
+pub fn build_change_statement_for(
+    kind: DbKind,
+    change: &RowChange,
+) -> Result<BuiltStatement, AppError> {
     match change {
         RowChange::Update {
             schema,
@@ -51,24 +66,30 @@ pub fn build_change_statement(change: &RowChange) -> Result<BuiltStatement, AppE
                     "Tidak ada kolom yang diubah untuk UPDATE".into(),
                 ));
             }
-            let target = format!("{}.{}", quote_ident(schema), quote_ident(table));
+            let target = format!(
+                "{}.{}",
+                quote_ident_for(kind, schema),
+                quote_ident_for(kind, table)
+            );
             let mut params = Vec::with_capacity(updates.len() + primary_key.len());
             let mut set_parts = Vec::with_capacity(updates.len());
             let mut preview_set = Vec::with_capacity(updates.len());
 
             for (col, val) in updates {
-                let idx = params.len() + 1;
-                set_parts.push(format!("{} = ${idx}", quote_ident(col)));
-                preview_set.push(format!("{} = {}", quote_ident(col), format_preview_value(val)));
+                let ph = placeholder(kind, params.len() + 1);
+                let qcol = quote_ident_for(kind, col);
+                set_parts.push(format!("{qcol} = {ph}"));
+                preview_set.push(format!("{qcol} = {}", format_preview_value(val)));
                 params.push(val.clone());
             }
 
             let mut where_parts = Vec::with_capacity(primary_key.len());
             let mut preview_where = Vec::with_capacity(primary_key.len());
             for (col, val) in primary_key {
-                let idx = params.len() + 1;
-                where_parts.push(format!("{} = ${idx}", quote_ident(col)));
-                preview_where.push(format!("{} = {}", quote_ident(col), format_preview_value(val)));
+                let ph = placeholder(kind, params.len() + 1);
+                let qcol = quote_ident_for(kind, col);
+                where_parts.push(format!("{qcol} = {ph}"));
+                preview_where.push(format!("{qcol} = {}", format_preview_value(val)));
                 params.push(val.clone());
             }
 
@@ -98,15 +119,20 @@ pub fn build_change_statement(change: &RowChange) -> Result<BuiltStatement, AppE
                     table: table.clone(),
                 });
             }
-            let target = format!("{}.{}", quote_ident(schema), quote_ident(table));
+            let target = format!(
+                "{}.{}",
+                quote_ident_for(kind, schema),
+                quote_ident_for(kind, table)
+            );
             let mut params = Vec::with_capacity(primary_key.len());
             let mut where_parts = Vec::with_capacity(primary_key.len());
             let mut preview_where = Vec::with_capacity(primary_key.len());
 
             for (col, val) in primary_key {
-                let idx = params.len() + 1;
-                where_parts.push(format!("{} = ${idx}", quote_ident(col)));
-                preview_where.push(format!("{} = {}", quote_ident(col), format_preview_value(val)));
+                let ph = placeholder(kind, params.len() + 1);
+                let qcol = quote_ident_for(kind, col);
+                where_parts.push(format!("{qcol} = {ph}"));
+                preview_where.push(format!("{qcol} = {}", format_preview_value(val)));
                 params.push(val.clone());
             }
 
@@ -130,16 +156,20 @@ pub fn build_change_statement(change: &RowChange) -> Result<BuiltStatement, AppE
                     "Tidak ada nilai kolom untuk INSERT".into(),
                 ));
             }
-            let target = format!("{}.{}", quote_ident(schema), quote_ident(table));
+            let target = format!(
+                "{}.{}",
+                quote_ident_for(kind, schema),
+                quote_ident_for(kind, table)
+            );
             let mut params = Vec::with_capacity(values.len());
             let mut cols = Vec::with_capacity(values.len());
             let mut placeholders = Vec::with_capacity(values.len());
             let mut preview_vals = Vec::with_capacity(values.len());
 
             for (col, val) in values {
-                let idx = params.len() + 1;
-                cols.push(quote_ident(col));
-                placeholders.push(format!("${idx}"));
+                let ph = placeholder(kind, params.len() + 1);
+                cols.push(quote_ident_for(kind, col));
+                placeholders.push(ph);
                 preview_vals.push(format_preview_value(val));
                 params.push(val.clone());
             }
@@ -162,9 +192,17 @@ pub fn build_change_statement(change: &RowChange) -> Result<BuiltStatement, AppE
     }
 }
 
-/// Validates and builds a parameterized SELECT query for server-side pagination, sorting, and filtering.
-/// Values are always emitted as `$n` bind parameters; identifiers are always double-quoted.
+/// Validates and builds a parameterized PostgreSQL SELECT query for server-side paging.
 pub fn build_table_page_sql(req: &TablePageRequest) -> Result<BuiltQuery, AppError> {
+    build_table_page_sql_for(DbKind::Postgres, req)
+}
+
+/// Validates and builds a parameterized SELECT query for the specified database engine.
+/// Values are always emitted as bind parameters (`$n` for PostgreSQL, `?` for MySQL).
+pub fn build_table_page_sql_for(
+    kind: DbKind,
+    req: &TablePageRequest,
+) -> Result<BuiltQuery, AppError> {
     if req.schema.trim().is_empty() || req.table.trim().is_empty() {
         return Err(AppError::Validation(
             "Schema dan nama tabel tidak boleh kosong".into(),
@@ -179,8 +217,8 @@ pub fn build_table_page_sql(req: &TablePageRequest) -> Result<BuiltQuery, AppErr
 
     let mut sql = format!(
         "SELECT * FROM {}.{}",
-        quote_ident(&req.schema),
-        quote_ident(&req.table)
+        quote_ident_for(kind, &req.schema),
+        quote_ident_for(kind, &req.table)
     );
     let mut filter_params = Vec::with_capacity(req.filters.len());
     let mut clauses = Vec::with_capacity(req.filters.len());
@@ -191,19 +229,27 @@ pub fn build_table_page_sql(req: &TablePageRequest) -> Result<BuiltQuery, AppErr
                 "Nama kolom filter tidak boleh kosong".into(),
             ));
         }
-        let col = quote_ident(&filter.column);
+        let col = quote_ident_for(kind, &filter.column);
         let op = filter.operator.trim().to_ascii_uppercase();
         match op.as_str() {
             "IS NULL" => clauses.push(format!("{col} IS NULL")),
             "IS NOT NULL" => clauses.push(format!("{col} IS NOT NULL")),
             "ILIKE" => {
-                let idx = filter_params.len() + 1;
-                clauses.push(format!("{col}::text ILIKE ${idx}"));
+                let ph = placeholder(kind, filter_params.len() + 1);
+                match kind {
+                    DbKind::Postgres => clauses.push(format!("{col}::text ILIKE {ph}")),
+                    DbKind::Mysql => {
+                        clauses.push(format!("LOWER(CAST({col} AS CHAR)) LIKE LOWER({ph})"))
+                    }
+                }
                 filter_params.push(format!("%{}%", filter.value));
             }
             "=" | "!=" | ">" | "<" | ">=" | "<=" => {
-                let idx = filter_params.len() + 1;
-                clauses.push(format!("{col}::text {op} ${idx}"));
+                let ph = placeholder(kind, filter_params.len() + 1);
+                match kind {
+                    DbKind::Postgres => clauses.push(format!("{col}::text {op} {ph}")),
+                    DbKind::Mysql => clauses.push(format!("CAST({col} AS CHAR) {op} {ph}")),
+                }
                 filter_params.push(filter.value.clone());
             }
             other => {
@@ -223,14 +269,14 @@ pub fn build_table_page_sql(req: &TablePageRequest) -> Result<BuiltQuery, AppErr
         && !sort_col.trim().is_empty()
     {
         sql.push_str(" ORDER BY ");
-        sql.push_str(&quote_ident(sort_col));
+        sql.push_str(&quote_ident_for(kind, sort_col));
         sql.push(' ');
         sql.push_str(req.sort_direction.as_sql());
     }
 
-    let limit_idx = filter_params.len() + 1;
-    let offset_idx = limit_idx + 1;
-    sql.push_str(&format!(" LIMIT ${limit_idx} OFFSET ${offset_idx}"));
+    let limit_ph = placeholder(kind, filter_params.len() + 1);
+    let offset_ph = placeholder(kind, filter_params.len() + 2);
+    sql.push_str(&format!(" LIMIT {limit_ph} OFFSET {offset_ph}"));
 
     Ok(BuiltQuery {
         sql,
@@ -279,6 +325,39 @@ mod tests {
     }
 
     #[test]
+    fn builds_mysql_parameterized_query_with_backticks() {
+        let req = TablePageRequest {
+            schema: "toko".into(),
+            table: "orders".into(),
+            filters: vec![
+                TableFilter {
+                    column: "status".into(),
+                    operator: "=".into(),
+                    value: "paid".into(),
+                },
+                TableFilter {
+                    column: "customer".into(),
+                    operator: "ILIKE".into(),
+                    value: "sari".into(),
+                },
+            ],
+            sort_column: Some("id".into()),
+            sort_direction: SortDirection::Desc,
+            limit: 25,
+            offset: 50,
+        };
+
+        let built = build_table_page_sql_for(DbKind::Mysql, &req).expect("build mysql query");
+        assert_eq!(
+            built.sql,
+            "SELECT * FROM `toko`.`orders` WHERE CAST(`status` AS CHAR) = ? AND LOWER(CAST(`customer` AS CHAR)) LIKE LOWER(?) ORDER BY `id` DESC LIMIT ? OFFSET ?"
+        );
+        assert_eq!(built.filter_params, vec!["paid", "%sari%"]);
+        assert_eq!(built.limit, 25);
+        assert_eq!(built.offset, 50);
+    }
+
+    #[test]
     fn escapes_sql_injection_attempts_in_identifiers_and_values() {
         let req = TablePageRequest {
             schema: "public".into(),
@@ -298,6 +377,23 @@ mod tests {
         assert!(built.sql.contains("\"orders\"\" ; DROP TABLE users; --\""));
         assert!(!built.sql.contains("OR '1'='1"));
         assert_eq!(built.filter_params, vec!["' OR '1'='1"]);
+
+        let mysql_req = TablePageRequest {
+            schema: "toko".into(),
+            table: "orders` ; DROP TABLE users; --".into(),
+            filters: vec![TableFilter {
+                column: "customer".into(),
+                operator: "=".into(),
+                value: "' OR '1'='1".into(),
+            }],
+            sort_column: None,
+            sort_direction: SortDirection::Asc,
+            limit: 10,
+            offset: 0,
+        };
+        let built_mysql = build_table_page_sql_for(DbKind::Mysql, &mysql_req).expect("mysql query");
+        assert!(built_mysql.sql.contains("`orders`` ; DROP TABLE users; --`"));
+        assert!(!built_mysql.sql.contains("OR '1'='1"));
     }
 
     #[test]
@@ -340,6 +436,16 @@ mod tests {
             "UPDATE \"public\".\"orders\" SET \"total\" = 185000 WHERE \"id\" = 1040;"
         );
         assert!(built.expects_single_row);
+
+        let built_mysql = build_change_statement_for(DbKind::Mysql, &change).expect("mysql update");
+        assert_eq!(
+            built_mysql.sql,
+            "UPDATE `public`.`orders` SET `total` = ? WHERE `id` = ?"
+        );
+        assert_eq!(
+            built_mysql.preview_sql,
+            "UPDATE `public`.`orders` SET `total` = 185000 WHERE `id` = 1040;"
+        );
     }
 
     #[test]

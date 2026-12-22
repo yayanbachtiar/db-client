@@ -88,6 +88,7 @@ pub fn connections() -> Vec<ConnectionConfig> {
         ConnectionConfig {
             id: "conn-local".into(),
             name: "toko_lokal".into(),
+            kind: crate::driver::DbKind::Postgres,
             host: "localhost".into(),
             port: 5432,
             database: "toko_db".into(),
@@ -97,6 +98,7 @@ pub fn connections() -> Vec<ConnectionConfig> {
         ConnectionConfig {
             id: "conn-prod".into(),
             name: "toko_server".into(),
+            kind: crate::driver::DbKind::Postgres,
             host: "db.toko.internal".into(),
             port: 5432,
             database: "toko_prod".into(),

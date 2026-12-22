@@ -6,8 +6,8 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::{DbClientApp, Screen};
 use crate::theme::{
-    PALETTE, font_mono, font_mono_medium, font_sans_medium, font_sans_semibold, link_button,
-    primary_button, shortcut_label,
+    PALETTE, animate_tab_underline, font_mono, font_mono_medium, font_sans_medium,
+    font_sans_semibold, link_button, primary_button, shortcut_label, spinner_label,
 };
 
 const SQL_KEYWORDS: &[&str] = &[
@@ -247,6 +247,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             // Multi-tab strip
             let tabs_w = ui.available_width();
+            let mut active_tab_rect: Option<egui::Rect> = None;
             let mut switch_to = None;
             let mut close_id = None;
             let mut add_new = false;
@@ -325,12 +326,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             }
 
                             if is_active {
-                                let underline = egui::Rect::from_min_max(
-                                    egui::pos2(rect.left(), rect.bottom() - 2.0),
-                                    rect.right_bottom(),
-                                );
-                                ui.painter()
-                                    .rect_filled(underline, CornerRadius::ZERO, PALETTE.accent);
+                                active_tab_rect = Some(rect);
                             }
 
                             if resp.clicked() && close_id != Some(id) {
@@ -364,6 +360,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         y,
                         Stroke::new(1.0, PALETTE.border),
                     );
+                    if let Some(rect) = active_tab_rect {
+                        animate_tab_underline(ui, "sql_tab_underline", rect.left(), rect.width(), y);
+                    }
                 });
 
             if let Some(id) = switch_to {
@@ -424,20 +423,22 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(16, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let status = if running {
-                            "Menjalankan query...".to_string()
-                        } else if error_msg.is_some() {
-                            "Query gagal".to_string()
-                        } else if is_live {
-                            format!("Hasil: {row_count} baris")
+                        if running {
+                            spinner_label(ui, "Menjalankan query...", PALETTE.secondary);
                         } else {
-                            format!("Hasil: {row_count} baris (data contoh)")
-                        };
-                        ui.label(
-                            RichText::new(status)
-                                .font(font_sans_medium(12.0))
-                                .color(PALETTE.secondary),
-                        );
+                            let status = if error_msg.is_some() {
+                                "Query gagal".to_string()
+                            } else if is_live {
+                                format!("Hasil: {row_count} baris")
+                            } else {
+                                format!("Hasil: {row_count} baris (data contoh)")
+                            };
+                            ui.label(
+                                RichText::new(status)
+                                    .font(font_sans_medium(12.0))
+                                    .color(PALETTE.secondary),
+                            );
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
                                 RichText::new(format!("{exec_ms} ms"))

@@ -4,6 +4,7 @@ pub mod driver;
 pub mod error;
 pub mod keychain;
 pub mod mock;
+pub mod mysql;
 pub mod postgres;
 pub mod query_builder;
 pub mod store;

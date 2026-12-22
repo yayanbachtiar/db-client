@@ -6,7 +6,7 @@ use egui::{Context, KeyboardShortcut, Modifiers};
 use tokio::runtime::Runtime;
 
 use crate::driver::{
-    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, Environment, QueryResult,
+    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment, QueryResult,
     RowChange, SortDirection, TableFilter, TableInfo, TablePageRequest,
 };
 use crate::error::AppError;
@@ -16,10 +16,68 @@ use crate::mock::{
     initial_filters, initial_pending_edits, rows_for, sql_history, sql_result_columns,
     sql_result_rows, tables,
 };
+use crate::mysql::MysqlDriver;
 use crate::postgres::{ConnectionTestResult, PostgresDriver};
 use crate::store;
 use crate::theme::install_theme;
 use crate::ui;
+
+#[derive(Clone)]
+pub enum ActiveDriver {
+    Postgres(PostgresDriver),
+    Mysql(MysqlDriver),
+}
+
+impl ActiveDriver {
+    pub async fn test_connection(
+        config: &ConnectionConfig,
+        password: &str,
+    ) -> Result<ConnectionTestResult, AppError> {
+        match config.kind {
+            DbKind::Postgres => PostgresDriver::test_connection(config, password).await,
+            DbKind::Mysql => MysqlDriver::test_connection(config, password).await,
+        }
+    }
+
+    pub async fn connect(config: &ConnectionConfig, password: &str) -> Result<Self, AppError> {
+        match config.kind {
+            DbKind::Postgres => PostgresDriver::connect(config, password)
+                .await
+                .map(Self::Postgres),
+            DbKind::Mysql => MysqlDriver::connect(config, password)
+                .await
+                .map(Self::Mysql),
+        }
+    }
+
+    pub async fn list_tables(&self) -> Result<Vec<TableInfo>, AppError> {
+        match self {
+            Self::Postgres(d) => d.list_tables().await,
+            Self::Mysql(d) => d.list_tables().await,
+        }
+    }
+
+    pub async fn fetch_table_page(&self, req: &TablePageRequest) -> Result<QueryResult, AppError> {
+        match self {
+            Self::Postgres(d) => d.fetch_table_page(req).await,
+            Self::Mysql(d) => d.fetch_table_page(req).await,
+        }
+    }
+
+    pub async fn query(&self, sql: &str) -> Result<QueryResult, AppError> {
+        match self {
+            Self::Postgres(d) => d.query(sql).await,
+            Self::Mysql(d) => d.query(sql).await,
+        }
+    }
+
+    pub async fn apply_changes(&self, changes: &[RowChange]) -> Result<ApplyChangesResult, AppError> {
+        match self {
+            Self::Postgres(d) => d.apply_changes(changes).await,
+            Self::Mysql(d) => d.apply_changes(changes).await,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -52,7 +110,7 @@ pub enum AsyncEvent {
     TestFinished(Result<ConnectionTestResult, AppError>),
     ConnectFinished {
         config: ConnectionConfig,
-        result: Result<PostgresDriver, AppError>,
+        result: Result<ActiveDriver, AppError>,
     },
     TablesLoaded(Result<Vec<TableInfo>, AppError>),
     PageLoaded(Result<QueryResult, AppError>),
@@ -64,6 +122,7 @@ pub enum AsyncEvent {
 }
 
 pub struct ConnectionForm {
+    pub kind: DbKind,
     pub name: String,
     pub host: String,
     pub port: String,
@@ -76,11 +135,12 @@ pub struct ConnectionForm {
 impl Default for ConnectionForm {
     fn default() -> Self {
         Self {
+            kind: DbKind::Postgres,
             name: String::new(),
             host: "localhost".into(),
-            port: "5432".into(),
+            port: DbKind::Postgres.default_port().to_string(),
             database: String::new(),
-            username: "postgres".into(),
+            username: DbKind::Postgres.default_username().into(),
             password: String::new(),
             environment: Environment::Local,
         }
@@ -106,6 +166,7 @@ impl ConnectionForm {
             } else {
                 name
             },
+            kind: self.kind,
             host: self.host.trim().to_string(),
             port,
             database: self.database.trim().to_string(),
@@ -121,7 +182,7 @@ pub struct DbClientApp {
     pub screen: Screen,
     pub connections: Vec<ConnectionConfig>,
     pub active_connection_id: String,
-    pub active_driver: Option<PostgresDriver>,
+    pub active_driver: Option<ActiveDriver>,
     pub is_live_connection: bool,
 
     pub tables: Vec<TableInfo>,
@@ -279,7 +340,7 @@ impl DbClientApp {
 
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = PostgresDriver::test_connection(&config, &password).await;
+            let res = ActiveDriver::test_connection(&config, &password).await;
             let _ = tx.send(AsyncEvent::TestFinished(res));
             ctx.request_repaint();
         });
@@ -331,13 +392,16 @@ impl DbClientApp {
     fn start_connect_with_password(&mut self, config: ConnectionConfig, password: String, ctx: Context) {
         self.conn_busy = true;
         self.conn_feedback = Some(ConnFeedback::Info(format!(
-            "Menghubungkan ke {} ({}:{})...",
-            config.name, config.host, config.port
+            "Menghubungkan ke {} ({} · {}:{})...",
+            config.name,
+            config.kind.label(),
+            config.host,
+            config.port
         )));
 
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
-            let res = PostgresDriver::connect(&config, &password).await;
+            let res = ActiveDriver::connect(&config, &password).await;
             let _ = tx.send(AsyncEvent::ConnectFinished {
                 config,
                 result: res,
@@ -346,7 +410,7 @@ impl DbClientApp {
         });
     }
 
-    fn start_load_tables(&mut self, driver: PostgresDriver, ctx: Context) {
+    fn start_load_tables(&mut self, driver: ActiveDriver, ctx: Context) {
         self.tables_loading = true;
         self.tables_error = None;
         let tx = self.event_tx.clone();

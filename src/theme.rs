@@ -266,3 +266,39 @@ pub fn link_button(ui: &mut Ui, label: &str) -> Response {
     );
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+/// Smoothly animates a horizontal tab underline between the previous and target rect.
+pub fn animate_tab_underline(
+    ui: &Ui,
+    id_salt: impl std::hash::Hash + Copy + std::fmt::Debug,
+    target_left: f32,
+    target_width: f32,
+    bottom_y: f32,
+) {
+    let ctx = ui.ctx();
+    let x = ctx.animate_value_with_time(
+        egui::Id::unique((id_salt, "x")),
+        target_left,
+        0.16,
+    );
+    let w = ctx.animate_value_with_time(
+        egui::Id::unique((id_salt, "w")),
+        target_width,
+        0.16,
+    );
+    let underline = egui::Rect::from_min_max(
+        egui::pos2(x, bottom_y - 2.0),
+        egui::pos2(x + w, bottom_y),
+    );
+    ui.painter()
+        .rect_filled(underline, CornerRadius::ZERO, PALETTE.accent);
+}
+
+/// Draws a compact native spinner beside muted status text.
+pub fn spinner_label(ui: &mut Ui, text: &str, color: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add(egui::Spinner::new().size(13.0).color(color));
+        ui.label(RichText::new(text).font(font_sans_medium(12.0)).color(color));
+    });
+}
