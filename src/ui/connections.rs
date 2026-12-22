@@ -3,11 +3,15 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke
 use crate::app::{ConnFeedback, DbClientApp, Screen};
 use crate::driver::{DbKind, Environment};
 use crate::theme::{
-    PALETTE, env_badge, font_mono, font_sans_medium, font_sans_semibold, link_button,
-    primary_button, secondary_button,
+    env_badge, font_mono, font_sans_medium, font_sans_semibold, is_neo, link_button, palette,
+    primary_button_busy, secondary_button, theme_toggle_button,
 };
+use crate::ui::fx;
 
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
+    let p = palette();
+    let neo = is_neo();
+    let bw = if neo { 2.0 } else { 1.0 };
     let ctx = ui.ctx().clone();
 
     // Saved connections sidebar
@@ -16,63 +20,101 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         .resizable(false)
         .frame(
             egui::Frame::NONE
-                .fill(PALETTE.panel)
-                .stroke(Stroke::new(1.0, PALETTE.border))
+                .fill(p.panel)
+                .stroke(Stroke::new(bw, p.border))
                 .inner_margin(Margin::symmetric(16, 16)),
         )
         .show(ui, |ui| {
-            if link_button(ui, "‹ Kembali").clicked() {
-                app.screen = Screen::DataGrid;
-            }
+            ui.horizontal(|ui| {
+                if link_button(ui, "‹ Kembali").clicked() {
+                    app.set_screen(Screen::DataGrid);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme_toggle_button(ui);
+                });
+            });
             ui.add_space(16.0);
             ui.label(
                 RichText::new("Koneksi tersimpan")
                     .font(font_sans_semibold(13.0))
-                    .color(PALETTE.text),
+                    .color(p.text),
             );
             ui.add_space(10.0);
 
             let conns = app.connections.clone();
+            if conns.is_empty() {
+                ui.label(
+                    RichText::new("Belum ada koneksi tersimpan.\nTambahkan koneksi baru di kanan.")
+                        .font(font_sans_medium(12.0))
+                        .color(p.muted),
+                );
+            }
             let active_id = app.active_connection_id.clone();
             for conn in conns {
                 let selected = conn.id == active_id;
-                let border = if selected {
-                    Stroke::new(1.5, PALETTE.accent)
+                let card_id = egui::Id::unique(("conn_card", &conn.id));
+                let was_hovered = ui
+                    .ctx()
+                    .memory(|m| m.data.get_temp::<bool>(card_id).unwrap_or(false));
+                let hover_t = fx::anim_bool(ui.ctx(), card_id.with("hover"), was_hovered, 0.14);
+                let base_border = if selected {
+                    fx::env_accent_color(conn.environment)
                 } else {
-                    Stroke::new(1.0, PALETTE.border)
+                    p.border
                 };
+                let border_c = if selected {
+                    base_border
+                } else {
+                    fx::lerp_color(base_border, p.accent, hover_t * 0.7)
+                };
+                let bg_c = fx::lerp_color(
+                    p.bg,
+                    Color32::from_rgb(0xf4, 0xf7, 0xff),
+                    hover_t * 0.75,
+                );
                 let frame = egui::Frame::NONE
-                    .fill(PALETTE.bg)
-                    .stroke(border)
+                    .fill(bg_c)
+                    .stroke(Stroke::new(if selected { 1.5 } else { 1.0 }, border_c))
                     .corner_radius(CornerRadius::same(6))
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
+                            if selected {
+                                fx::pulsing_dot(
+                                    ui,
+                                    fx::env_accent_color(conn.environment),
+                                    app.is_live_connection,
+                                );
+                            }
                             ui.vertical(|ui| {
                                 ui.label(
                                     RichText::new(&conn.name)
                                         .font(font_sans_medium(13.0))
-                                        .color(PALETTE.text),
+                                        .color(p.text),
                                 );
-                                ui.label(
-                                    RichText::new(conn.kind.label())
-                                        .font(font_sans_medium(11.0))
-                                        .color(PALETTE.muted),
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    fx::engine_badge(ui, conn.kind);
+                                    ui.label(
+                                        RichText::new(format!("{}:{}", conn.host, conn.port))
+                                            .font(font_mono(10.5))
+                                            .color(p.muted),
+                                    );
+                                });
                             });
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 env_badge(ui, conn.environment);
                             });
                         });
                     });
-                if !app.conn_busy
-                    && frame
-                        .response
-                        .interact(Sense::click())
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                {
+                let card_resp = frame
+                    .response
+                    .interact(Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                ui.ctx()
+                    .memory_mut(|m| m.data.insert_temp(card_id, card_resp.hovered()));
+                if !app.conn_busy && card_resp.clicked() {
                     app.start_connect_saved(conn, ctx.clone());
                 }
                 ui.add_space(8.0);
@@ -81,8 +123,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
     // Centered connection form
     egui::CentralPanel::default()
-        .frame(egui::Frame::NONE.fill(PALETTE.bg))
+        .frame(egui::Frame::NONE.fill(p.bg))
         .show(ui, |ui| {
+            // Live-updating TablePlus environment strip matching selected form environment
+            fx::env_accent_strip(ui, app.conn_form.environment, app.conn_busy);
             ui.vertical_centered(|ui| {
                 ui.add_space(70.0);
                 ui.allocate_ui_with_layout(
@@ -92,21 +136,77 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         ui.label(
                             RichText::new(format!("Koneksi {} baru", app.conn_form.kind.label()))
                                 .font(font_sans_semibold(22.0))
-                                .color(PALETTE.text),
+                                .color(p.text),
                         );
                         ui.add_space(16.0);
 
                         form_label(ui, "Database Engine");
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 20.0;
+                            ui.spacing_mut().item_spacing.x = 10.0;
                             let prev_kind = app.conn_form.kind;
-                            ui.radio_value(
-                                &mut app.conn_form.kind,
-                                DbKind::Postgres,
-                                "PostgreSQL",
-                            );
-                            ui.radio_value(&mut app.conn_form.kind, DbKind::Mysql, "MySQL");
+                            for (kind, label) in [
+                                (DbKind::Postgres, "PostgreSQL"),
+                                (DbKind::Mysql, "MySQL"),
+                            ] {
+                                let selected = app.conn_form.kind == kind;
+                                let (_, accent, short) = fx::engine_badge_colors(kind);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    Vec2::new(146.0, 36.0),
+                                    Sense::click(),
+                                );
+                                let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                let sel_t = fx::anim_bool(
+                                    ui.ctx(),
+                                    resp.id.with("eng_sel"),
+                                    selected,
+                                    0.15,
+                                );
+                                let hov_t = fx::anim_bool(
+                                    ui.ctx(),
+                                    resp.id.with("eng_hov"),
+                                    resp.hovered() && !selected,
+                                    0.12,
+                                );
+                                let bg = if selected {
+                                    fx::lerp_color(
+                                        p.bg,
+                                        Color32::from_rgb(0xf2, 0xf6, 0xff),
+                                        sel_t,
+                                    )
+                                } else {
+                                    fx::lerp_color(p.bg, p.hover, hov_t)
+                                };
+                                let border = fx::lerp_color(p.border, accent, sel_t);
+                                ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+                                ui.painter().rect_stroke(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+                                    egui::StrokeKind::Inside,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 14.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    short,
+                                    font_mono(11.0),
+                                    accent,
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rect.left() + 40.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    if selected {
+                                        font_sans_semibold(12.5)
+                                    } else {
+                                        font_sans_medium(12.5)
+                                    },
+                                    p.text,
+                                );
+                                if resp.clicked() {
+                                    app.conn_form.kind = kind;
+                                }
+                            }
                             if app.conn_form.kind != prev_kind {
                                 if app.conn_form.port.trim() == prev_kind.default_port().to_string()
                                 {
@@ -216,9 +316,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     msg.as_str(),
                                 ),
                                 ConnFeedback::Success(msg) => (
-                                    PALETTE.badge_local_bg,
+                                    p.badge_local_bg,
                                     Color32::from_rgb(0xb8, 0xe3, 0xc6),
-                                    PALETTE.badge_local_fg,
+                                    p.badge_local_fg,
                                     msg.as_str(),
                                 ),
                                 ConnFeedback::Error(msg) => (
@@ -236,25 +336,35 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
-                                    if app.conn_busy && matches!(feedback, ConnFeedback::Info(_)) {
-                                        crate::theme::spinner_label(ui, text, fg);
-                                    } else {
+                                    ui.horizontal(|ui| {
+                                        if app.conn_busy
+                                            && matches!(feedback, ConnFeedback::Info(_))
+                                        {
+                                            fx::inline_spinner(ui, 14.0, fg);
+                                        }
                                         ui.label(
                                             RichText::new(text)
                                                 .font(font_sans_medium(12.0))
                                                 .color(fg),
                                         );
-                                    }
+                                    });
                                 });
                         }
 
                         ui.add_space(22.0);
-                        ui.add_enabled_ui(!app.conn_busy, |ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                if primary_button(ui, "Simpan dan hubungkan").clicked() {
-                                    app.start_save_and_connect(ctx.clone());
-                                }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let save_label = if app.conn_busy {
+                                "Menghubungkan..."
+                            } else {
+                                "Simpan dan hubungkan"
+                            };
+                            if primary_button_busy(ui, save_label, app.conn_busy).clicked()
+                                && !app.conn_busy
+                            {
+                                app.start_save_and_connect(ctx.clone());
+                            }
+                            ui.add_enabled_ui(!app.conn_busy, |ui| {
                                 if secondary_button(ui, "Tes koneksi").clicked() {
                                     app.start_test_connection(ctx.clone());
                                 }
@@ -267,10 +377,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 }
 
 fn form_label(ui: &mut egui::Ui, label: &str) {
+    let p = palette();
     ui.label(
         RichText::new(label)
             .font(font_sans_medium(12.5))
-            .color(PALETTE.text),
+            .color(p.text),
     );
     ui.add_space(4.0);
 }

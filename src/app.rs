@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 use eframe::App;
 use egui::{Context, KeyboardShortcut, Modifiers};
@@ -11,11 +12,7 @@ use crate::driver::{
 };
 use crate::error::AppError;
 use crate::keychain;
-use crate::mock::{
-    DEFAULT_SQL, FilterChip, FilterOp, PendingEdit, QueryHistoryItem, columns_for, connections,
-    initial_filters, initial_pending_edits, rows_for, sql_history, sql_result_columns,
-    sql_result_rows, tables,
-};
+use crate::mock::{FilterChip, FilterOp, PendingEdit, QueryHistoryItem};
 use crate::mysql::MysqlDriver;
 use crate::postgres::{ConnectionTestResult, PostgresDriver};
 use crate::store;
@@ -91,6 +88,14 @@ pub enum ConnFeedback {
     Info(String),
     Success(String),
     Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Toast {
+    pub message: String,
+    pub is_error: bool,
+    pub created_at: Instant,
+    pub duration_s: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -208,10 +213,21 @@ pub struct DbClientApp {
     pub sort_column: Option<String>,
     pub sort_desc: bool,
     pub page: usize,
-    pub rows_by_table: HashMap<String, Vec<Vec<String>>>,
     pub pending_edits: Vec<PendingEdit>,
     pub editing_cell: Option<(String, String, String)>,
+    pub selected_row_pk: Option<String>,
     pub status_message: Option<String>,
+    pub toast: Option<Toast>,
+    pub sparkle_at: Option<Instant>,
+    pub sql_finish_flash: HashMap<u64, Instant>,
+    pub page_loaded_at: Option<Instant>,
+    pub screen_changed_at: Instant,
+
+    // TablePlus-style Cmd+K command palette
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_selected: usize,
+    pub palette_opened_at: Instant,
 
     // SQL Editor multi-tab state
     pub sql_tabs: Vec<SqlTab>,
@@ -238,78 +254,73 @@ impl DbClientApp {
         let (event_tx, event_rx) = mpsc::channel();
 
         let saved = store::load_connections().unwrap_or_default();
-        let conns = if saved.is_empty() {
-            connections()
+        let start_screen = if saved.is_empty() {
+            Screen::Connections
         } else {
-            saved
+            Screen::DataGrid
         };
-        let active_connection_id = conns[0].id.clone();
-
-        let tbls = tables();
-        let mut rows_by_table = HashMap::new();
-        for t in &tbls {
-            rows_by_table.insert(t.name.clone(), rows_for(&t.name));
-        }
-        let mut filters_by_table = HashMap::new();
-        filters_by_table.insert("orders".into(), initial_filters());
+        let active_connection_id = saved.first().map(|c| c.id.clone()).unwrap_or_default();
 
         Self {
-            screen: Screen::DataGrid,
-            connections: conns,
+            screen: start_screen,
+            connections: saved,
             active_connection_id,
             active_driver: None,
             is_live_connection: false,
-            tables: tbls,
+            tables: Vec::new(),
             tables_loading: false,
             tables_error: None,
             table_search: String::new(),
             focus_table_search: false,
-            open_tabs: vec!["orders".into(), "products".into(), "customers".into()],
-            active_schema: "public".into(),
-            active_table: "orders".into(),
+            open_tabs: Vec::new(),
+            active_schema: String::new(),
+            active_table: String::new(),
             page_loading: false,
             page_error: None,
             page_exec_ms: 0,
             live_columns: Vec::new(),
             live_rows: Vec::new(),
             pending_page_reload: false,
-            filters_by_table,
-            next_filter_id: 3,
+            filters_by_table: HashMap::new(),
+            next_filter_id: 1,
             adding_filter: false,
             new_filter_col: String::new(),
             new_filter_op: FilterOp::Eq,
             new_filter_val: String::new(),
-            sort_column: Some("id".into()),
-            sort_desc: true,
+            sort_column: None,
+            sort_desc: false,
             page: 1,
-            rows_by_table,
-            pending_edits: initial_pending_edits(),
+            pending_edits: Vec::new(),
             editing_cell: None,
+            selected_row_pk: None,
             status_message: None,
+            toast: None,
+            sparkle_at: None,
+            sql_finish_flash: HashMap::new(),
+            page_loaded_at: None,
+            screen_changed_at: Instant::now(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_selected: 0,
+            palette_opened_at: Instant::now(),
             sql_tabs: vec![SqlTab {
                 id: 1,
                 title: "Query 1".into(),
-                sql: DEFAULT_SQL.into(),
-                columns: sql_result_columns(),
-                rows: sql_result_rows(),
-                exec_ms: 14,
+                sql: String::new(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                exec_ms: 0,
                 running: false,
                 error: None,
                 is_live: false,
             }],
             active_sql_tab_id: 1,
             next_sql_tab_id: 2,
-            sql_history: {
-                let persisted = store::load_history().unwrap_or_default();
-                if persisted.is_empty() {
-                    sql_history()
-                } else {
-                    persisted
-                        .into_iter()
-                        .map(|sql| QueryHistoryItem { sql })
-                        .collect()
-                }
-            },
+            sql_history: store::load_history()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|sql| QueryHistoryItem { sql })
+                .collect(),
             conn_form: ConnectionForm::default(),
             conn_feedback: None,
             conn_busy: false,
@@ -319,11 +330,40 @@ impl DbClientApp {
         }
     }
 
-    pub fn active_connection(&self) -> &ConnectionConfig {
+    pub fn active_connection(&self) -> Option<&ConnectionConfig> {
         self.connections
             .iter()
             .find(|c| c.id == self.active_connection_id)
-            .unwrap_or(&self.connections[0])
+            .or_else(|| self.connections.first())
+    }
+
+    pub fn set_screen(&mut self, next: Screen) {
+        if self.screen != next {
+            self.screen = next;
+            self.screen_changed_at = Instant::now();
+        }
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            is_error,
+            created_at: Instant::now(),
+            duration_s: if is_error { 3.6 } else { 2.4 },
+        });
+    }
+
+    pub fn trigger_sparkle(&mut self) {
+        self.sparkle_at = Some(Instant::now());
+    }
+
+    pub fn toggle_palette(&mut self) {
+        self.palette_open = !self.palette_open;
+        if self.palette_open {
+            self.palette_query.clear();
+            self.palette_selected = 0;
+            self.palette_opened_at = Instant::now();
+        }
     }
 
     pub fn start_test_connection(&mut self, ctx: Context) {
@@ -336,7 +376,10 @@ impl DbClientApp {
         };
         let password = self.conn_form.password.clone();
         self.conn_busy = true;
-        self.conn_feedback = Some(ConnFeedback::Info("Menguji koneksi PostgreSQL...".into()));
+        self.conn_feedback = Some(ConnFeedback::Info(format!(
+            "Menguji koneksi {}...",
+            config.kind.label()
+        )));
 
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
@@ -467,9 +510,10 @@ impl DbClientApp {
                 AsyncEvent::TestFinished(Ok(info)) => {
                     self.conn_busy = false;
                     self.conn_feedback = Some(ConnFeedback::Success(format!(
-                        "Terhubung ke PostgreSQL {} ({} ms)",
+                        "Terhubung ke {} ({} ms)",
                         info.server_version, info.latency_ms
                     )));
+                    self.trigger_sparkle();
                 }
                 AsyncEvent::TestFinished(Err(err)) => {
                     self.conn_busy = false;
@@ -485,12 +529,15 @@ impl DbClientApp {
                     self.active_driver = Some(driver);
                     self.is_live_connection = true;
                     self.conn_feedback = None;
-                    self.status_message = Some(format!(
+                    let msg = format!(
                         "Terhubung ke {} ({})",
                         config.name,
                         config.environment.label()
-                    ));
-                    self.screen = Screen::DataGrid;
+                    );
+                    self.status_message = Some(msg.clone());
+                    self.show_toast(msg, false);
+                    self.trigger_sparkle();
+                    self.set_screen(Screen::DataGrid);
                     self.start_load_tables(driver_clone, ctx.clone());
                 }
                 AsyncEvent::ConnectFinished {
@@ -531,24 +578,29 @@ impl DbClientApp {
                         .into_iter()
                         .map(|row| row.into_iter().map(json_value_to_display).collect())
                         .collect();
+                    self.page_loaded_at = Some(Instant::now());
                 }
                 AsyncEvent::PageLoaded(Err(err)) => {
                     self.page_loading = false;
-                    self.page_error = Some(err.to_string());
+                    let msg = err.to_string();
+                    self.show_toast(msg.clone(), true);
+                    self.page_error = Some(msg);
                 }
                 AsyncEvent::ChangesCommitted(Ok(res)) => {
                     self.pending_edits.retain(|e| e.table != self.active_table);
                     self.editing_cell = None;
                     self.page_error = None;
-                    self.status_message = Some(format!(
-                        "{} baris diperbarui dalam 1 transaksi",
-                        res.affected_rows
-                    ));
+                    let msg = format!("{} baris diperbarui dalam 1 transaksi", res.affected_rows);
+                    self.status_message = Some(msg.clone());
+                    self.show_toast(msg, false);
+                    self.trigger_sparkle();
                     self.pending_page_reload = true;
                 }
                 AsyncEvent::ChangesCommitted(Err(err)) => {
                     // Keep staged edits intact so the user can review or discard after rollback.
-                    self.page_error = Some(err.to_string());
+                    let msg = err.to_string();
+                    self.show_toast(msg.clone(), true);
+                    self.page_error = Some(msg);
                 }
                 AsyncEvent::SqlExecuted { tab_id, result } => {
                     if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -564,9 +616,12 @@ impl DbClientApp {
                                     .into_iter()
                                     .map(|r| r.into_iter().map(json_value_to_display).collect())
                                     .collect();
+                                self.sql_finish_flash.insert(tab_id, Instant::now());
                             }
                             Err(err) => {
-                                tab.error = Some(err.to_string());
+                                let msg = err.to_string();
+                                tab.error = Some(msg.clone());
+                                self.show_toast(msg, true);
                             }
                         }
                     }
@@ -576,7 +631,13 @@ impl DbClientApp {
     }
 
     pub fn can_edit_active_table(&self) -> bool {
-        if self.active_connection().environment.is_read_only() {
+        if !self.is_live_connection {
+            return false;
+        }
+        if self
+            .active_connection()
+            .is_some_and(|c| c.environment.is_read_only())
+        {
             return false;
         }
         self.tables
@@ -586,11 +647,7 @@ impl DbClientApp {
     }
 
     pub fn active_columns(&self) -> Vec<ColumnInfo> {
-        if self.is_live_connection && !self.live_columns.is_empty() {
-            self.live_columns.clone()
-        } else {
-            columns_for(&self.active_table)
-        }
+        self.live_columns.clone()
     }
 
     pub fn select_table(&mut self, table: &str) {
@@ -600,13 +657,10 @@ impl DbClientApp {
         self.active_table = table.to_string();
         self.page = 1;
         self.editing_cell = None;
+        self.selected_row_pk = None;
         self.adding_filter = false;
-        self.sort_column = if self.is_live_connection {
-            None
-        } else {
-            columns_for(table).first().map(|c| c.name.clone())
-        };
-        self.sort_desc = !self.is_live_connection && table == "orders";
+        self.sort_column = None;
+        self.sort_desc = false;
         if !self.open_tabs.iter().any(|t| t == table) {
             self.open_tabs.push(table.to_string());
         }
@@ -681,16 +735,10 @@ impl DbClientApp {
             return;
         };
         let pk_col_name = cols[pk_idx].name.clone();
-        let source_rows = if self.is_live_connection {
-            Some(&self.live_rows)
-        } else {
-            self.rows_by_table.get(&self.active_table)
-        };
-        let old_val = source_rows
-            .and_then(|rows| {
-                rows.iter()
-                    .find(|r| r.get(pk_idx).map(String::as_str) == Some(row_pk))
-            })
+        let old_val = self
+            .live_rows
+            .iter()
+            .find(|r| r.get(pk_idx).map(String::as_str) == Some(row_pk))
             .and_then(|r| r.get(col_idx).cloned())
             .unwrap_or_default();
 
@@ -744,38 +792,15 @@ impl DbClientApp {
             return;
         }
 
-        let cols = columns_for(&self.active_table);
-        let Some(pk_idx) = cols.iter().position(|c| c.is_primary_key) else {
-            return;
-        };
-        if let Some(rows) = self.rows_by_table.get_mut(&self.active_table) {
-            for edit in &edits {
-                if let Some(col_idx) = cols.iter().position(|c| c.name == edit.column)
-                    && let Some(row) = rows
-                        .iter_mut()
-                        .find(|r| r.get(pk_idx).map(String::as_str) == Some(&edit.row_pk_value))
-                    && col_idx < row.len()
-                {
-                    row[col_idx] = edit.new_value.clone();
-                }
-            }
-        }
-        let count = edits.len();
-        self.pending_edits.retain(|e| e.table != self.active_table);
-        self.status_message = Some(format!("{count} perubahan disimpan (simulasi dummy)"));
+        self.show_toast("Hubungkan ke database terlebih dahulu", true);
     }
 
-    pub fn filtered_and_patched_rows(&self) -> Vec<(String, Vec<String>)> {
-        let cols = columns_for(&self.active_table);
-        let Some(rows) = self.rows_by_table.get(&self.active_table) else {
-            return Vec::new();
-        };
+    pub fn patched_live_rows(&self) -> Vec<(String, Vec<String>)> {
+        let cols = &self.live_columns;
         let pk_idx = cols.iter().position(|c| c.is_primary_key).unwrap_or(0);
-        let filters = self.current_filters();
-
-        let mut out: Vec<(String, Vec<String>)> = rows
+        self.live_rows
             .iter()
-            .filter_map(|row| {
+            .map(|row| {
                 let row_pk = row.get(pk_idx).cloned().unwrap_or_default();
                 let mut patched = row.clone();
                 for edit in &self.pending_edits {
@@ -787,26 +812,9 @@ impl DbClientApp {
                         patched[col_idx] = edit.new_value.clone();
                     }
                 }
-                let ok = filters.iter().all(|f| matches_filter(&cols, &patched, f));
-                ok.then_some((row_pk, patched))
+                (row_pk, patched)
             })
-            .collect();
-
-        if let Some(sort_col) = &self.sort_column
-            && let Some(sort_idx) = cols.iter().position(|c| c.name == *sort_col)
-        {
-            out.sort_by(|a, b| {
-                let av = a.1.get(sort_idx).map(String::as_str).unwrap_or("");
-                let bv = b.1.get(sort_idx).map(String::as_str).unwrap_or("");
-                let ord = match (av.parse::<f64>(), bv.parse::<f64>()) {
-                    (Ok(an), Ok(bn)) => an.partial_cmp(&bn).unwrap_or(std::cmp::Ordering::Equal),
-                    _ => av.cmp(bv),
-                };
-                if self.sort_desc { ord.reverse() } else { ord }
-            });
-        }
-
-        out
+            .collect()
     }
 
     pub fn active_sql_tab(&self) -> &SqlTab {
@@ -889,30 +897,32 @@ impl DbClientApp {
             return;
         }
 
-        if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
-            tab.error = None;
-            tab.exec_ms = 12;
-        }
+        self.show_toast("Hubungkan ke database terlebih dahulu untuk menjalankan SQL", true);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
         if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::K))
+        }) {
+            self.toggle_palette();
+        } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::E))
         }) {
-            self.screen = Screen::SqlEditor;
+            self.set_screen(Screen::SqlEditor);
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::N))
         }) {
-            self.screen = Screen::Connections;
+            self.set_screen(Screen::Connections);
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
         }) {
-            self.screen = Screen::DataGrid;
+            self.set_screen(Screen::DataGrid);
             self.focus_table_search = true;
         }
     }
 }
 
+#[cfg(test)]
 fn matches_filter(cols: &[ColumnInfo], row: &[String], filter: &FilterChip) -> bool {
     let Some(idx) = cols.iter().position(|c| c.name == filter.column) else {
         return true;
@@ -1051,6 +1061,26 @@ impl App for DbClientApp {
             Screen::SqlEditor => ui::sql_editor::show(self, ui),
             Screen::Connections => ui::connections::show(self, ui),
         }
+
+        // TablePlus-style animated Cmd+K Command Palette
+        ui::palette::show(self, &ctx);
+
+        // Celebratory sparkle burst on successful commit / connect
+        if let Some(at) = self.sparkle_at {
+            let screen = ctx.content_rect();
+            let origin = egui::pos2(screen.right() - 120.0, screen.bottom() - 68.0);
+            if ui::fx::sparkle_burst(&ctx, origin, at.elapsed().as_secs_f32()) {
+                self.sparkle_at = None;
+            }
+        }
+
+        // Global floating animated toast overlay
+        if let Some(toast) = &self.toast {
+            let elapsed = toast.created_at.elapsed().as_secs_f32();
+            if ui::fx::show_toast(&ctx, &toast.message, toast.is_error, elapsed, toast.duration_s) {
+                self.toast = None;
+            }
+        }
     }
 }
 
@@ -1089,7 +1119,13 @@ mod tests {
 
     #[test]
     fn filter_handles_numeric_and_text_comparisons() {
-        let cols = columns_for("orders");
+        let cols = vec![
+            ColumnInfo { name: "id".into(), data_type: "integer".into(), is_primary_key: true, is_numeric: true },
+            ColumnInfo { name: "customer".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false },
+            ColumnInfo { name: "status".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false },
+            ColumnInfo { name: "total".into(), data_type: "numeric".into(), is_primary_key: false, is_numeric: true },
+            ColumnInfo { name: "created_at".into(), data_type: "timestamptz".into(), is_primary_key: false, is_numeric: false },
+        ];
         let row = vec![
             "1040".into(),
             "Dewi".into(),

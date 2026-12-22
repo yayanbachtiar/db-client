@@ -1,6 +1,7 @@
 //! Structured light palette, bundled fonts, and crisp widget styling inspired by ZapFast.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
@@ -8,6 +9,52 @@ use egui::{
 };
 
 use crate::driver::Environment;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeMode {
+    Clean,
+    NeoBrutal,
+}
+
+impl ThemeMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "Clean Light",
+            Self::NeoBrutal => "Neo-Brutalism",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Clean => Self::NeoBrutal,
+            Self::NeoBrutal => Self::Clean,
+        }
+    }
+}
+
+static NEO_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+pub fn is_neo() -> bool {
+    NEO_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn theme_mode() -> ThemeMode {
+    if is_neo() {
+        ThemeMode::NeoBrutal
+    } else {
+        ThemeMode::Clean
+    }
+}
+
+pub fn palette() -> Palette {
+    if is_neo() { NEO_PALETTE } else { PALETTE }
+}
+
+pub fn set_theme_mode(ctx: &Context, mode: ThemeMode) {
+    NEO_ACTIVE.store(mode == ThemeMode::NeoBrutal, Ordering::Relaxed);
+    apply_visuals(ctx, mode);
+    ctx.request_repaint();
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -64,6 +111,35 @@ pub const PALETTE: Palette = Palette {
     sql_string: Color32::from_rgb(0x1d, 0x6f, 0x3c),
     sql_number: Color32::from_rgb(0x1f, 0x5f, 0xd1),
     sql_comment: Color32::from_rgb(0x84, 0x90, 0xa3),
+};
+
+/// High-contrast Neo-Brutalism palette: warm cream canvas, pitch-black ink, acid yellow accent.
+pub const NEO_PALETTE: Palette = Palette {
+    bg: Color32::from_rgb(0xff, 0xfd, 0xf5),
+    panel: Color32::from_rgb(0xff, 0xf4, 0xd6),
+    sidebar: Color32::from_rgb(0xf6, 0xf0, 0xe0),
+    hover: Color32::from_rgb(0xff, 0xea, 0x9f),
+    border: Color32::from_rgb(0x11, 0x11, 0x11),
+    border_subtle: Color32::from_rgb(0x22, 0x22, 0x22),
+    text: Color32::from_rgb(0x11, 0x11, 0x11),
+    secondary: Color32::from_rgb(0x33, 0x33, 0x33),
+    muted: Color32::from_rgb(0x55, 0x55, 0x55),
+    accent: Color32::from_rgb(0xff, 0xe1, 0x35),
+    accent_hover: Color32::from_rgb(0xff, 0xd0, 0x00),
+    on_accent: Color32::from_rgb(0x11, 0x11, 0x11),
+    badge_local_bg: Color32::from_rgb(0x7c, 0xf3, 0xb0),
+    badge_local_fg: Color32::from_rgb(0x11, 0x11, 0x11),
+    badge_staging_bg: Color32::from_rgb(0x93, 0xc5, 0xfd),
+    badge_staging_fg: Color32::from_rgb(0x11, 0x11, 0x11),
+    badge_prod_bg: Color32::from_rgb(0xff, 0x8b, 0x6b),
+    badge_prod_fg: Color32::from_rgb(0x11, 0x11, 0x11),
+    pending_cell: Color32::from_rgb(0xff, 0xea, 0x70),
+    pending_bar: Color32::from_rgb(0xff, 0xe1, 0x35),
+    pending_border: Color32::from_rgb(0x11, 0x11, 0x11),
+    sql_keyword: Color32::from_rgb(0x7c, 0x3a, 0xed),
+    sql_string: Color32::from_rgb(0x04, 0x78, 0x57),
+    sql_number: Color32::from_rgb(0x1d, 0x4e, 0xd8),
+    sql_comment: Color32::from_rgb(0x66, 0x66, 0x66),
 };
 
 pub fn font_sans_medium(size: f32) -> FontId {
@@ -144,38 +220,65 @@ pub fn install_theme(ctx: &Context) {
         .push("jetbrains_mono_medium".into());
 
     ctx.set_fonts(fonts);
+    apply_visuals(ctx, theme_mode());
+}
+
+/// Applies `egui` widget visuals and spacing for the active `ThemeMode`.
+pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
+    let p = match mode {
+        ThemeMode::Clean => PALETTE,
+        ThemeMode::NeoBrutal => NEO_PALETTE,
+    };
+    let neo = mode == ThemeMode::NeoBrutal;
+    let radius = if neo {
+        CornerRadius::same(4)
+    } else {
+        CornerRadius::same(6)
+    };
+    let stroke_w = if neo { 1.5 } else { 1.0 };
 
     let mut visuals = Visuals::light();
-    visuals.panel_fill = PALETTE.bg;
-    visuals.window_fill = PALETTE.bg;
-    visuals.extreme_bg_color = PALETTE.bg;
-    visuals.faint_bg_color = PALETTE.sidebar;
-    visuals.override_text_color = Some(PALETTE.text);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 46);
-    visuals.selection.stroke = Stroke::new(1.0, PALETTE.accent);
+    visuals.panel_fill = p.bg;
+    visuals.window_fill = p.bg;
+    visuals.extreme_bg_color = if neo { Color32::WHITE } else { p.bg };
+    visuals.faint_bg_color = p.sidebar;
+    visuals.override_text_color = Some(p.text);
+    visuals.selection.bg_fill = if neo {
+        Color32::from_rgb(0xff, 0xe1, 0x35)
+    } else {
+        Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 46)
+    };
+    visuals.selection.stroke = Stroke::new(stroke_w, if neo { p.border } else { p.accent });
 
-    visuals.widgets.noninteractive.bg_fill = PALETTE.bg;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, PALETTE.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, PALETTE.text);
-    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.noninteractive.bg_fill = p.bg;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(stroke_w, p.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = PALETTE.bg;
-    visuals.widgets.inactive.weak_bg_fill = PALETTE.bg;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, Color32::from_rgb(0xd5, 0xdb, 0xe5));
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, PALETTE.text);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+    visuals.widgets.inactive.bg_fill = if neo { Color32::WHITE } else { p.bg };
+    visuals.widgets.inactive.weak_bg_fill = if neo { Color32::WHITE } else { p.bg };
+    visuals.widgets.inactive.bg_stroke = Stroke::new(
+        stroke_w,
+        if neo {
+            p.border
+        } else {
+            Color32::from_rgb(0xd5, 0xdb, 0xe5)
+        },
+    );
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.inactive.corner_radius = radius;
 
-    visuals.widgets.hovered.bg_fill = PALETTE.hover;
-    visuals.widgets.hovered.weak_bg_fill = PALETTE.hover;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, PALETTE.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, PALETTE.text);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+    visuals.widgets.hovered.bg_fill = p.hover;
+    visuals.widgets.hovered.weak_bg_fill = p.hover;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(stroke_w, if neo { p.border } else { p.accent });
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.hovered.corner_radius = radius;
 
-    visuals.widgets.active.bg_fill = PALETTE.hover;
-    visuals.widgets.active.weak_bg_fill = PALETTE.hover;
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, PALETTE.accent);
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, PALETTE.text);
-    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+    visuals.widgets.active.bg_fill = p.hover;
+    visuals.widgets.active.weak_bg_fill = p.hover;
+    visuals.widgets.active.bg_stroke = Stroke::new(stroke_w, if neo { p.border } else { p.accent });
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
+    visuals.widgets.active.corner_radius = radius;
 
     ctx.set_visuals(visuals);
 
@@ -212,59 +315,264 @@ pub fn shortcut_label(key: &str) -> String {
 }
 
 pub fn env_badge(ui: &mut Ui, env: Environment) {
+    let p = palette();
+    let neo = is_neo();
     let (bg, fg) = match env {
-        Environment::Local => (PALETTE.badge_local_bg, PALETTE.badge_local_fg),
-        Environment::Staging => (PALETTE.badge_staging_bg, PALETTE.badge_staging_fg),
-        Environment::Production => (PALETTE.badge_prod_bg, PALETTE.badge_prod_fg),
+        Environment::Local => (p.badge_local_bg, p.badge_local_fg),
+        Environment::Staging => (p.badge_staging_bg, p.badge_staging_fg),
+        Environment::Production => (p.badge_prod_bg, p.badge_prod_fg),
     };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(env.label().to_string(), font_sans_medium(11.0), fg);
+    let galley = ui.painter().layout_no_wrap(
+        env.label().to_string(),
+        if neo {
+            font_sans_semibold(10.5)
+        } else {
+            font_sans_medium(11.0)
+        },
+        fg,
+    );
     let pad = Vec2::new(7.0, 3.0);
     let desired = galley.size() + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    let radius = CornerRadius::same(if neo { 3 } else { 4 });
+    if neo {
+        ui.painter()
+            .rect_filled(rect.translate(Vec2::new(1.5, 1.5)), radius, p.border);
+    }
+    ui.painter().rect_filled(rect, radius, bg);
+    if neo {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.5, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
     ui.painter().galley(rect.min + pad, galley, fg);
 }
 
+pub fn theme_toggle_button(ui: &mut Ui) -> Response {
+    let neo = is_neo();
+    let label = if neo { "BRUTAL ✦" } else { "CLEAN" };
+    let resp = secondary_button(ui, label);
+    if resp.clicked() {
+        set_theme_mode(ui.ctx(), theme_mode().toggle());
+    }
+    resp.on_hover_text(if neo {
+        "Ganti ke Clean Light"
+    } else {
+        "Ganti ke Neo-Brutalism"
+    })
+}
+
 pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(font_sans_medium(12.5))
-            .color(PALETTE.on_accent),
-    )
-    .fill(PALETTE.accent)
-    .stroke(Stroke::NONE)
-    .corner_radius(CornerRadius::same(6))
-    .min_size(Vec2::new(0.0, 30.0));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    primary_button_busy(ui, label, false)
+}
+
+pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
+    let p = palette();
+    let neo = is_neo();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        if neo {
+            font_sans_semibold(12.5)
+        } else {
+            font_sans_medium(12.5)
+        },
+        p.on_accent,
+    );
+    let spinner_w = if busy { 18.0 } else { 0.0 };
+    let desired = Vec2::new(galley.size().x + 24.0 + spinner_w, 30.0);
+    let sense = if busy {
+        egui::Sense::hover()
+    } else {
+        egui::Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    let resp = if busy {
+        resp
+    } else {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    };
+
+    let hover_t =
+        crate::ui::fx::anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered() && !busy, 0.12);
+    let press_t = crate::ui::fx::anim_bool(
+        ui.ctx(),
+        resp.id.with("press"),
+        resp.is_pointer_button_down_on(),
+        0.07,
+    );
+    let base_fill = if busy {
+        if neo {
+            Color32::from_rgb(0xf4, 0xd8, 0x4b)
+        } else {
+            Color32::from_rgb(0x4b, 0x7b, 0xd8)
+        }
+    } else {
+        crate::ui::fx::lerp_color(p.accent, p.accent_hover, hover_t)
+    };
+    let radius = CornerRadius::same(if neo { 4 } else { 6 });
+
+    let draw_rect = if neo {
+        // Tactile neo-brutal lift on hover, snap straight into hard shadow on press!
+        let offset = press_t * 3.0 - hover_t * 1.0 * (1.0 - press_t);
+        let shadow_off = (3.0 - press_t * 2.5 + hover_t * 1.0 * (1.0 - press_t)).max(0.0);
+        ui.painter().rect_filled(
+            rect.translate(Vec2::splat(shadow_off)),
+            radius,
+            p.border,
+        );
+        rect.translate(Vec2::splat(offset))
+    } else {
+        if !busy {
+            let shadow_rect = rect.translate(Vec2::new(0.0, 1.5 - press_t * 1.0));
+            ui.painter().rect_filled(
+                shadow_rect,
+                radius,
+                Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (28.0 + 22.0 * hover_t) as u8),
+            );
+        }
+        rect.translate(Vec2::new(0.0, press_t * 1.0))
+    };
+
+    ui.painter().rect_filled(draw_rect, radius, base_fill);
+    if neo {
+        ui.painter().rect_stroke(
+            draw_rect,
+            radius,
+            Stroke::new(2.0, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let text_x = if busy {
+        draw_rect.left() + 12.0 + spinner_w
+    } else {
+        draw_rect.center().x - galley.size().x * 0.5
+    };
+    let text_pos = egui::pos2(text_x, draw_rect.center().y - galley.size().y * 0.5);
+    if busy {
+        let sp_center = egui::pos2(draw_rect.left() + 16.0, draw_rect.center().y);
+        crate::ui::fx::spinner_arc(ui, sp_center, 5.5, 1.7, p.on_accent);
+    }
+    ui.painter().galley(text_pos, galley, p.on_accent);
+    resp
 }
 
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(font_sans_medium(12.5))
-            .color(PALETTE.text),
-    )
-    .fill(PALETTE.bg)
-    .stroke(Stroke::new(1.0, Color32::from_rgb(0xcf, 0xd6, 0xe2)))
-    .corner_radius(CornerRadius::same(6))
-    .min_size(Vec2::new(0.0, 30.0));
-    ui.add(btn)
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
+    let p = palette();
+    let neo = is_neo();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        if neo {
+            font_sans_semibold(12.0)
+        } else {
+            font_sans_medium(12.5)
+        },
+        p.text,
+    );
+    let desired = Vec2::new(galley.size().x + 22.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let hover_t = crate::ui::fx::anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.12);
+    let press_t = crate::ui::fx::anim_bool(
+        ui.ctx(),
+        resp.id.with("press"),
+        resp.is_pointer_button_down_on(),
+        0.07,
+    );
+    let radius = CornerRadius::same(if neo { 4 } else { 6 });
+    let bg = crate::ui::fx::lerp_color(if neo { Color32::WHITE } else { p.bg }, p.hover, hover_t);
+    let border = if neo {
+        p.border
+    } else {
+        crate::ui::fx::lerp_color(
+            Color32::from_rgb(0xcf, 0xd6, 0xe2),
+            Color32::from_rgb(0xa8, 0xb6, 0xcc),
+            hover_t,
+        )
+    };
+    let draw_rect = if neo {
+        let offset = press_t * 2.0 - hover_t * 0.5 * (1.0 - press_t);
+        let shadow_off = (2.5 - press_t * 2.0 + hover_t * 0.5 * (1.0 - press_t)).max(0.0);
+        ui.painter().rect_filled(
+            rect.translate(Vec2::splat(shadow_off)),
+            radius,
+            p.border,
+        );
+        rect.translate(Vec2::splat(offset))
+    } else {
+        rect.translate(Vec2::new(0.0, press_t * 1.0))
+    };
+
+    ui.painter().rect_filled(draw_rect, radius, bg);
+    ui.painter().rect_stroke(
+        draw_rect,
+        radius,
+        Stroke::new(if neo { 1.8 } else { 1.0 }, border),
+        egui::StrokeKind::Inside,
+    );
+    let text_pos = egui::pos2(
+        draw_rect.center().x - galley.size().x * 0.5,
+        draw_rect.center().y - galley.size().y * 0.5,
+    );
+    ui.painter().galley(text_pos, galley, p.text);
+    resp
 }
 
 pub fn link_button(ui: &mut Ui, label: &str) -> Response {
-    let resp = ui.add(
-        egui::Label::new(
-            RichText::new(label)
-                .font(font_sans_medium(13.0))
-                .color(PALETTE.accent),
-        )
-        .sense(egui::Sense::click()),
+    let p = palette();
+    let neo = is_neo();
+    let fg_base = if neo {
+        p.text
+    } else {
+        p.accent
+    };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        if neo {
+            font_sans_semibold(12.5)
+        } else {
+            font_sans_medium(13.0)
+        },
+        fg_base,
     );
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    let desired = galley.size() + Vec2::new(10.0, 5.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+
+    let hover_t = crate::ui::fx::anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.12);
+    if hover_t > 0.01 {
+        let pill_bg = if neo {
+            Color32::from_rgba_unmultiplied(0xff, 0xe1, 0x35, (235.0 * hover_t) as u8)
+        } else {
+            Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (18.0 * hover_t) as u8)
+        };
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(if neo { 3 } else { 5 }), pill_bg);
+        if neo && hover_t > 0.25 {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(3),
+                Stroke::new(
+                    1.5,
+                    Color32::from_rgba_unmultiplied(17, 17, 17, (255.0 * hover_t) as u8),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    let fg = if neo {
+        p.text
+    } else {
+        crate::ui::fx::lerp_color(p.accent, p.accent_hover, hover_t)
+    };
+    let text_pos = rect.center() - galley.size() * 0.5;
+    ui.painter().galley(text_pos, galley, fg);
+    resp
 }
 
 /// Smoothly animates a horizontal tab underline between the previous and target rect.

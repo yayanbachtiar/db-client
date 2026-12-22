@@ -1,0 +1,608 @@
+//! TablePlus-inspired UI animation primitives, empty states, and micro-interactions.
+
+use egui::{
+    Align2, Color32, Context, CornerRadius, Id, Pos2, Rect, Stroke, Ui, Vec2, pos2, vec2,
+};
+
+use crate::driver::{DbKind, Environment};
+use crate::theme::{font_mono_medium, font_sans_medium, font_sans_semibold, is_neo, palette};
+
+/// Linearly interpolates between two `Color32` values.
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 * inv + b.r() as f32 * t).round() as u8,
+        (a.g() as f32 * inv + b.g() as f32 * t).round() as u8,
+        (a.b() as f32 * inv + b.b() as f32 * t).round() as u8,
+        (a.a() as f32 * inv + b.a() as f32 * t).round() as u8,
+    )
+}
+
+/// Smooth ease-out cubic curve (`0..=1` -> `0..=1`).
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Smoothly animates a boolean state (`0.0` or `1.0`) using egui's animation clock.
+pub fn anim_bool(ctx: &Context, id: Id, value: bool, duration_s: f32) -> f32 {
+    ctx.animate_value_with_time(id, if value { 1.0 } else { 0.0 }, duration_s)
+}
+
+/// Smoothly animates a float target value (e.g. tab underline X or width).
+pub fn anim_f32(ctx: &Context, id: Id, target: f32, duration_s: f32) -> f32 {
+    ctx.animate_value_with_time(id, target, duration_s)
+}
+
+/// TablePlus-style signature accent color for each database environment.
+pub fn env_accent_color(env: Environment) -> Color32 {
+    match env {
+        Environment::Local => Color32::from_rgb(0x22, 0xa0, 0x55),
+        Environment::Staging => Color32::from_rgb(0x1f, 0x5f, 0xd1),
+        Environment::Production => Color32::from_rgb(0xd9, 0x6b, 0x16),
+    }
+}
+
+/// Color palette `(bg, fg, short_label)` for database engine badge pills.
+pub fn engine_badge_colors(kind: DbKind) -> (Color32, Color32, &'static str) {
+    match kind {
+        DbKind::Postgres => (
+            Color32::from_rgb(0xe6, 0xef, 0xfc),
+            Color32::from_rgb(0x1f, 0x5f, 0xd1),
+            "PG",
+        ),
+        DbKind::Mysql => (
+            Color32::from_rgb(0xe0, 0xf5, 0xf4),
+            Color32::from_rgb(0x0f, 0x76, 0x6e),
+            "MY",
+        ),
+    }
+}
+
+/// Draws a compact color-coded database engine pill (`PG` or `MY`).
+pub fn engine_badge(ui: &mut Ui, kind: DbKind) {
+    let p = palette();
+    let neo = is_neo();
+    let (bg, fg, short) = engine_badge_colors(kind);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(short.to_string(), font_mono_medium(10.5), if neo { p.text } else { fg });
+    let pad = vec2(6.0, 2.5);
+    let desired = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let radius = CornerRadius::same(if neo { 3 } else { 4 });
+    if neo {
+        ui.painter()
+            .rect_filled(rect.translate(vec2(1.5, 1.5)), radius, p.border);
+    }
+    ui.painter().rect_filled(rect, radius, bg);
+    if neo {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.5, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .galley(rect.min + pad, galley, if neo { p.text } else { fg });
+}
+
+/// Draws a crisp TablePlus-style environment strip along the very top of a panel.
+/// In Neo-Brutalism mode the strip is bolder (5px) with a 1.5px black bottom rule.
+pub fn env_accent_strip(ui: &Ui, env: Environment, busy: bool) {
+    let neo = is_neo();
+    let rect = ui.max_rect();
+    let strip_h = if neo { 5.0 } else { 3.0 };
+    let strip = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + strip_h));
+    let base = env_accent_color(env);
+    ui.painter().rect_filled(strip, CornerRadius::ZERO, base);
+    if neo {
+        ui.painter().hline(
+            strip.x_range(),
+            strip.bottom(),
+            Stroke::new(1.5, Color32::from_rgb(0x11, 0x11, 0x11)),
+        );
+    }
+
+    if busy {
+        let t = ui.input(|i| i.time) as f32;
+        let phase = (t * 0.95).fract();
+        let band_w = (strip.width() * 0.24).clamp(90.0, 260.0);
+        let x0 = strip.left() - band_w + phase * (strip.width() + band_w * 2.0);
+        let highlight = Rect::from_min_max(
+            pos2(x0.max(strip.left()), strip.top()),
+            pos2((x0 + band_w).min(strip.right()), strip.bottom()),
+        );
+        if highlight.width() > 1.0 {
+            ui.painter().rect_filled(
+                highlight,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(255, 255, 255, 170),
+            );
+        }
+        ui.ctx().request_repaint();
+    }
+}
+
+/// Draws a breathing status dot indicating live/active connection state.
+pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
+    let size = Vec2::splat(14.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let center = rect.center();
+    let painter = ui.painter();
+
+    if active {
+        let t = ui.input(|i| i.time) as f32;
+        let pulse = (t * 2.4).sin() * 0.5 + 0.5;
+        let halo_r = 4.2 + pulse * 3.2;
+        let halo_alpha = (66.0 * (1.0 - pulse * 0.72)) as u8;
+        painter.circle_filled(
+            center,
+            halo_r,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), halo_alpha),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+
+    painter.circle_filled(center, 3.6, color);
+}
+
+/// Draws a smooth rotating arc spinner centered at `center`.
+pub fn spinner_arc(ui: &Ui, center: Pos2, radius: f32, stroke_width: f32, color: Color32) {
+    let t = ui.input(|i| i.time) as f32;
+    let start_angle = t * 5.2;
+    let sweep = std::f32::consts::PI * 1.35;
+    let segments = 18;
+
+    let mut pts = Vec::with_capacity(segments + 1);
+    for i in 0..=segments {
+        let a = start_angle + sweep * (i as f32 / segments as f32);
+        pts.push(pos2(center.x + radius * a.cos(), center.y + radius * a.sin()));
+    }
+
+    ui.painter().circle_stroke(
+        center,
+        radius,
+        Stroke::new(
+            stroke_width,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 45),
+        ),
+    );
+    ui.painter()
+        .add(egui::Shape::line(pts, Stroke::new(stroke_width, color)));
+    ui.ctx().request_repaint();
+}
+
+/// Allocates and paints a compact inline spinner widget.
+pub fn inline_spinner(ui: &mut Ui, size: f32, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
+    spinner_arc(ui, rect.center(), size * 0.36, 1.8, color);
+}
+
+/// Draws a sleek 2px sweeping indeterminate progress bar across `rect`.
+pub fn indeterminate_bar(ui: &Ui, rect: Rect, color: Color32) {
+    let painter = ui.painter();
+    painter.rect_filled(
+        rect,
+        CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 30),
+    );
+
+    let t = ui.input(|i| i.time) as f32;
+    let phase = (t * 1.15).fract();
+    let seg_w = (rect.width() * 0.28).clamp(60.0, 220.0);
+    let x0 = rect.left() - seg_w + phase * (rect.width() + seg_w * 2.0);
+    let bar = Rect::from_min_max(
+        pos2(x0.max(rect.left()), rect.top()),
+        pos2((x0 + seg_w).min(rect.right()), rect.bottom()),
+    );
+    if bar.width() > 1.0 {
+        painter.rect_filled(bar, CornerRadius::same(1), color);
+    }
+    ui.ctx().request_repaint();
+}
+
+/// Draws TablePlus-style animated sliding underline for a horizontal tab strip.
+pub fn sliding_tab_underline(
+    ui: &Ui,
+    id: Id,
+    target_left: f32,
+    target_right: f32,
+    bottom_y: f32,
+    color: Color32,
+) {
+    let neo = is_neo();
+    let anim_l = anim_f32(ui.ctx(), id.with("l"), target_left, 0.17);
+    let anim_r = anim_f32(ui.ctx(), id.with("r"), target_right, 0.17);
+    let h = if neo { 4.0 } else { 2.5 };
+    let underline = Rect::from_min_max(pos2(anim_l, bottom_y - h), pos2(anim_r, bottom_y));
+    ui.painter().rect_filled(
+        underline,
+        CornerRadius::same(if neo { 0 } else { 1 }),
+        if neo {
+            Color32::from_rgb(0x11, 0x11, 0x11)
+        } else {
+            color
+        },
+    );
+}
+
+/// Paints an animated skeleton shimmer grid while data is loading.
+pub fn shimmer_skeleton_table(ui: &mut Ui, col_count: usize, row_count: usize) {
+    let p = palette();
+    let t = ui.input(|i| i.time) as f32;
+    let cols = col_count.clamp(2, 8);
+    let rows = row_count.clamp(4, 14);
+    let avail_w = ui.available_width().max(240.0);
+    let row_h = 36.0;
+    let col_w = avail_w / cols as f32;
+
+    let (full_rect, _) =
+        ui.allocate_exact_size(vec2(avail_w, (rows + 1) as f32 * row_h), egui::Sense::hover());
+    let painter = ui.painter();
+
+    let (base_c, shine_c) = if is_neo() {
+        (
+            Color32::from_rgb(0xf2, 0xe8, 0xc9),
+            Color32::from_rgb(0xff, 0xf6, 0xd8),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xed, 0xf0, 0xf5),
+            Color32::from_rgb(0xf8, 0xfa, 0xfd),
+        )
+    };
+
+    for c in 0..cols {
+        let x = full_rect.left() + c as f32 * col_w + 14.0;
+        let w = (col_w * 0.45).clamp(40.0, 96.0);
+        let pill = Rect::from_min_size(pos2(x, full_rect.top() + 12.0), vec2(w, 10.0));
+        painter.rect_filled(pill, CornerRadius::same(4), base_c);
+    }
+    painter.hline(
+        full_rect.x_range(),
+        full_rect.top() + 34.0,
+        Stroke::new(if is_neo() { 1.8 } else { 1.0 }, p.border),
+    );
+
+    for r in 0..rows {
+        let y = full_rect.top() + 34.0 + r as f32 * row_h;
+        for c in 0..cols {
+            let phase = (t * 2.3 - r as f32 * 0.16 - c as f32 * 0.1).sin() * 0.5 + 0.5;
+            let color = lerp_color(base_c, shine_c, phase * 0.88);
+            let pseudo = ((r * 37 + c * 17) % 40) as f32 / 100.0;
+            let w = (col_w * (0.42 + pseudo)).clamp(36.0, col_w - 28.0);
+            let x = full_rect.left() + c as f32 * col_w + 14.0;
+            let pill = Rect::from_min_size(pos2(x, y + 12.0), vec2(w, 12.0));
+            painter.rect_filled(pill, CornerRadius::same(4), color);
+        }
+        painter.hline(
+            full_rect.x_range(),
+            y + row_h,
+            Stroke::new(1.0, p.border_subtle),
+        );
+    }
+
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(24));
+}
+
+/// Returns semantic pill colors `(bg, fg)` for recognizable status/boolean values.
+pub fn status_pill_colors(val: &str) -> Option<(Color32, Color32)> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "paid" | "active" | "completed" | "success" | "succeeded" | "approved" | "shipped"
+        | "true" | "ok" | "online" => Some((
+            Color32::from_rgb(0xe3, 0xf5, 0xe8),
+            Color32::from_rgb(0x1d, 0x6f, 0x3c),
+        )),
+        "pending" | "processing" | "waiting" | "draft" | "queued" | "in_progress"
+        | "partially_paid" | "unpaid" => Some((
+            Color32::from_rgb(0xfe, 0xf3, 0xd6),
+            Color32::from_rgb(0x9a, 0x5b, 0x13),
+        )),
+        "failed" | "cancelled" | "canceled" | "refunded" | "error" | "rejected" | "expired"
+        | "inactive" | "false" | "blocked" => Some((
+            Color32::from_rgb(0xfe, 0xec, 0xec),
+            Color32::from_rgb(0x9b, 0x1c, 0x1c),
+        )),
+        _ => None,
+    }
+}
+
+/// Draws a compact semantic pill chip in the cell (TablePlus-style status readability).
+pub fn draw_value_pill(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) {
+    let neo = is_neo();
+    let p = palette();
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        font_mono_medium(11.5),
+        if neo { p.text } else { fg },
+    );
+    let pad = vec2(7.0, 2.5);
+    let desired = galley.size() + pad * 2.0;
+    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    let radius = CornerRadius::same(if neo { 4 } else { 10 });
+    ui.painter().rect_filled(rect, radius, bg);
+    if neo {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.4, p.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter()
+        .galley(rect.min + pad, galley, if neo { p.text } else { fg });
+}
+
+/// Renders an animated floating database icon with concentric breathing rings.
+pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph: &str) {
+    let p = palette();
+    let neo = is_neo();
+    let t = ui.input(|i| i.time) as f32;
+    let bob = (t * 2.0).sin() * 4.0;
+    let pulse = (t * 1.8).sin() * 0.5 + 0.5;
+
+    let (hero_rect, _) = ui.allocate_exact_size(vec2(120.0, 96.0), egui::Sense::hover());
+    let center = pos2(hero_rect.center().x, hero_rect.center().y + bob);
+    let painter = ui.painter();
+
+    if neo {
+        let card = Rect::from_center_size(center, vec2(62.0, 56.0));
+        let radius = CornerRadius::same(6);
+        painter.rect_filled(
+            card.translate(vec2(4.0 + pulse * 1.5, 4.0 + pulse * 1.5)),
+            radius,
+            p.border,
+        );
+        painter.rect_filled(card, radius, p.accent);
+        painter.rect_stroke(
+            card,
+            radius,
+            Stroke::new(2.2, p.border),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon_glyph,
+            font_mono_medium(17.0),
+            p.text,
+        );
+    } else {
+        painter.circle_filled(
+            center,
+            36.0 + pulse * 10.0,
+            Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (20.0 * (1.0 - pulse * 0.5)) as u8),
+        );
+        painter.circle_filled(
+            center,
+            28.0 + pulse * 4.0,
+            Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 26),
+        );
+        painter.circle_filled(center, 24.0, p.bg);
+        painter.circle_stroke(
+            center,
+            24.0,
+            Stroke::new(1.5, Color32::from_rgb(0xc7, 0xd7, 0xf7)),
+        );
+        painter.text(
+            center,
+            Align2::CENTER_CENTER,
+            icon_glyph,
+            font_mono_medium(15.0),
+            p.accent,
+        );
+    }
+
+    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(title)
+            .font(font_sans_semibold(16.0))
+            .color(p.text),
+    );
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(subtitle)
+            .font(font_sans_medium(12.5))
+            .color(p.secondary),
+    );
+
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(24));
+}
+
+/// Subtle celebratory sparkle burst rendered near the bottom-right when an action succeeds.
+/// Returns `true` when the animation has finished.
+pub fn sparkle_burst(ctx: &Context, origin: Pos2, elapsed_s: f32) -> bool {
+    let duration = 0.78;
+    if elapsed_s >= duration {
+        return true;
+    }
+    let progress = (elapsed_s / duration).clamp(0.0, 1.0);
+    let ease = ease_out_cubic(progress);
+    let fade = (1.0 - progress).powi(2);
+
+    let colors = [
+        Color32::from_rgb(0x22, 0xa0, 0x55),
+        Color32::from_rgb(0x1f, 0x5f, 0xd1),
+        Color32::from_rgb(0xf5, 0x9e, 0x0b),
+        Color32::from_rgb(0x10, 0xb9, 0x81),
+        Color32::from_rgb(0x63, 0x66, 0xf1),
+    ];
+
+    egui::Area::new(Id::unique("sparkle_burst_overlay"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(Pos2::ZERO)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            for i in 0..14 {
+                let angle = -std::f32::consts::PI * 0.95
+                    + (i as f32 / 13.0) * std::f32::consts::PI * 1.15;
+                let speed = 42.0 + ((i * 29) % 38) as f32;
+                let dist = speed * ease;
+                let gravity = 28.0 * progress * progress;
+                let p = pos2(
+                    origin.x + angle.cos() * dist,
+                    origin.y + angle.sin() * dist + gravity,
+                );
+                let r = (3.4 - progress * 2.1).max(1.2);
+                let base = colors[i % colors.len()];
+                let c = Color32::from_rgba_unmultiplied(
+                    base.r(),
+                    base.g(),
+                    base.b(),
+                    (240.0 * fade) as u8,
+                );
+                painter.circle_filled(p, r, c);
+            }
+        });
+
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    false
+}
+
+/// Draws a floating animated toast notification in the bottom-right corner.
+/// Returns `true` if the toast has expired and should be cleared by the caller.
+pub fn show_toast(
+    ctx: &Context,
+    message: &str,
+    is_error: bool,
+    elapsed_s: f32,
+    duration_s: f32,
+) -> bool {
+    if elapsed_s >= duration_s {
+        return true;
+    }
+
+    let enter_t = ease_out_cubic((elapsed_s / 0.22).clamp(0.0, 1.0));
+    let exit_t = if elapsed_s > duration_s - 0.28 {
+        ((duration_s - elapsed_s) / 0.28).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let alpha_f = (enter_t * exit_t).clamp(0.0, 1.0);
+    let slide_y = (1.0 - enter_t) * 18.0 + (1.0 - exit_t) * 10.0;
+
+    let neo = is_neo();
+    let (bg_base, border_base, fg_base, accent_base, icon) = if is_error {
+        if neo {
+            (
+                Color32::from_rgb(0xff, 0x8b, 0x6b),
+                Color32::from_rgb(0x11, 0x11, 0x11),
+                Color32::from_rgb(0x11, 0x11, 0x11),
+                Color32::from_rgb(0x11, 0x11, 0x11),
+                "!",
+            )
+        } else {
+            (
+                Color32::from_rgb(0xff, 0xf5, 0xf5),
+                Color32::from_rgb(0xf2, 0xb8, 0xb8),
+                Color32::from_rgb(0x88, 0x13, 0x13),
+                Color32::from_rgb(0xc8, 0x28, 0x28),
+                "!",
+            )
+        }
+    } else if neo {
+        (
+            Color32::from_rgb(0x7c, 0xf3, 0xb0),
+            Color32::from_rgb(0x11, 0x11, 0x11),
+            Color32::from_rgb(0x11, 0x11, 0x11),
+            Color32::from_rgb(0x11, 0x11, 0x11),
+            "✓",
+        )
+    } else {
+        (
+            Color32::from_rgb(0x18, 0x1f, 0x2c),
+            Color32::from_rgb(0x2a, 0x34, 0x47),
+            Color32::WHITE,
+            Color32::from_rgb(0x34, 0xd3, 0x99),
+            "✓",
+        )
+    };
+
+    let with_alpha = |c: Color32| {
+        Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * alpha_f) as u8)
+    };
+
+    let screen = ctx.content_rect();
+    let max_w = (screen.width() - 32.0).clamp(180.0, 380.0);
+
+    egui::Area::new(Id::unique("floating_toast"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos2(screen.right() - 18.0, screen.bottom() - 48.0 + slide_y))
+        .pivot(Align2::RIGHT_BOTTOM)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let text_galley = ui.painter().layout(
+                message.to_string(),
+                font_sans_medium(12.5),
+                with_alpha(fg_base),
+                max_w - 52.0,
+            );
+            let pad_y = 10.0;
+            let box_w = (text_galley.size().x + 48.0).clamp(180.0, max_w);
+            let box_h = text_galley.size().y + pad_y * 2.0 + 3.0;
+            let (rect, _) = ui.allocate_exact_size(vec2(box_w, box_h), egui::Sense::hover());
+
+            let painter = ui.painter();
+            let radius = CornerRadius::same(if neo { 5 } else { 8 });
+            let shadow = if neo {
+                rect.translate(vec2(4.0, 4.0))
+            } else {
+                rect.translate(vec2(0.0, 4.0))
+            };
+            let shadow_c = if neo {
+                Color32::from_rgba_unmultiplied(17, 17, 17, (255.0 * alpha_f) as u8)
+            } else {
+                Color32::from_rgba_unmultiplied(0, 0, 0, (44.0 * alpha_f) as u8)
+            };
+            painter.rect_filled(shadow, radius, shadow_c);
+            painter.rect_filled(rect, radius, with_alpha(bg_base));
+            painter.rect_stroke(
+                rect,
+                radius,
+                Stroke::new(if neo { 2.0 } else { 1.0 }, with_alpha(border_base)),
+                egui::StrokeKind::Inside,
+            );
+
+            let icon_center = pos2(rect.left() + 20.0, rect.center().y - 1.5);
+            painter.circle_filled(
+                icon_center,
+                9.0,
+                Color32::from_rgba_unmultiplied(
+                    accent_base.r(),
+                    accent_base.g(),
+                    accent_base.b(),
+                    (46.0 * alpha_f) as u8,
+                ),
+            );
+            painter.text(
+                icon_center,
+                Align2::CENTER_CENTER,
+                icon,
+                font_sans_medium(11.5),
+                with_alpha(accent_base),
+            );
+
+            painter.galley(
+                pos2(rect.left() + 36.0, rect.top() + pad_y - 1.0),
+                text_galley,
+                with_alpha(fg_base),
+            );
+
+            let progress = (1.0 - elapsed_s / duration_s).clamp(0.0, 1.0);
+            let bar_rect = Rect::from_min_max(
+                pos2(rect.left() + 2.0, rect.bottom() - 2.5),
+                pos2(rect.left() + 2.0 + (rect.width() - 4.0) * progress, rect.bottom() - 0.5),
+            );
+            painter.rect_filled(bar_rect, CornerRadius::same(1), with_alpha(accent_base));
+        });
+
+    ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    false
+}
