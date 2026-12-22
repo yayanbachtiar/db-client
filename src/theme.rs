@@ -113,33 +113,33 @@ pub const PALETTE: Palette = Palette {
     sql_comment: Color32::from_rgb(0x84, 0x90, 0xa3),
 };
 
-/// High-contrast Neo-Brutalism palette: warm cream canvas, pitch-black ink, acid yellow accent.
+/// Full-throttle Neo-Brutalism palette: warm poster cream, acid yellow, bold lilac, hot pink, neon lime, pure #000 ink.
 pub const NEO_PALETTE: Palette = Palette {
-    bg: Color32::from_rgb(0xff, 0xfd, 0xf5),
-    panel: Color32::from_rgb(0xff, 0xf4, 0xd6),
-    sidebar: Color32::from_rgb(0xf6, 0xf0, 0xe0),
-    hover: Color32::from_rgb(0xff, 0xea, 0x9f),
-    border: Color32::from_rgb(0x11, 0x11, 0x11),
-    border_subtle: Color32::from_rgb(0x22, 0x22, 0x22),
-    text: Color32::from_rgb(0x11, 0x11, 0x11),
-    secondary: Color32::from_rgb(0x33, 0x33, 0x33),
-    muted: Color32::from_rgb(0x55, 0x55, 0x55),
-    accent: Color32::from_rgb(0xff, 0xe1, 0x35),
-    accent_hover: Color32::from_rgb(0xff, 0xd0, 0x00),
-    on_accent: Color32::from_rgb(0x11, 0x11, 0x11),
-    badge_local_bg: Color32::from_rgb(0x7c, 0xf3, 0xb0),
-    badge_local_fg: Color32::from_rgb(0x11, 0x11, 0x11),
-    badge_staging_bg: Color32::from_rgb(0x93, 0xc5, 0xfd),
-    badge_staging_fg: Color32::from_rgb(0x11, 0x11, 0x11),
-    badge_prod_bg: Color32::from_rgb(0xff, 0x8b, 0x6b),
-    badge_prod_fg: Color32::from_rgb(0x11, 0x11, 0x11),
-    pending_cell: Color32::from_rgb(0xff, 0xea, 0x70),
-    pending_bar: Color32::from_rgb(0xff, 0xe1, 0x35),
-    pending_border: Color32::from_rgb(0x11, 0x11, 0x11),
-    sql_keyword: Color32::from_rgb(0x7c, 0x3a, 0xed),
-    sql_string: Color32::from_rgb(0x04, 0x78, 0x57),
-    sql_number: Color32::from_rgb(0x1d, 0x4e, 0xd8),
-    sql_comment: Color32::from_rgb(0x66, 0x66, 0x66),
+    bg: Color32::from_rgb(0xff, 0xf8, 0xdc),
+    panel: Color32::from_rgb(0xff, 0xde, 0x00),
+    sidebar: Color32::from_rgb(0xc4, 0xb5, 0xfd),
+    hover: Color32::from_rgb(0xa3, 0xe6, 0x35),
+    border: Color32::BLACK,
+    border_subtle: Color32::BLACK,
+    text: Color32::BLACK,
+    secondary: Color32::from_rgb(0x18, 0x18, 0x1b),
+    muted: Color32::from_rgb(0x27, 0x27, 0x2a),
+    accent: Color32::from_rgb(0xff, 0x5c, 0x8d),
+    accent_hover: Color32::from_rgb(0xff, 0x33, 0x70),
+    on_accent: Color32::BLACK,
+    badge_local_bg: Color32::from_rgb(0xa3, 0xe6, 0x35),
+    badge_local_fg: Color32::BLACK,
+    badge_staging_bg: Color32::from_rgb(0x38, 0xbd, 0xf8),
+    badge_staging_fg: Color32::BLACK,
+    badge_prod_bg: Color32::from_rgb(0xff, 0x55, 0x55),
+    badge_prod_fg: Color32::BLACK,
+    pending_cell: Color32::from_rgb(0xfe, 0xf0, 0x8a),
+    pending_bar: Color32::from_rgb(0x38, 0xbd, 0xf8),
+    pending_border: Color32::BLACK,
+    sql_keyword: Color32::from_rgb(0xd9, 0x00, 0x6c),
+    sql_string: Color32::from_rgb(0x00, 0x7a, 0x33),
+    sql_number: Color32::from_rgb(0x00, 0x44, 0xff),
+    sql_comment: Color32::from_rgb(0x52, 0x52, 0x5b),
 };
 
 pub fn font_sans_medium(size: f32) -> FontId {
@@ -231,11 +231,11 @@ pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
     };
     let neo = mode == ThemeMode::NeoBrutal;
     let radius = if neo {
-        CornerRadius::same(4)
+        CornerRadius::ZERO
     } else {
         CornerRadius::same(6)
     };
-    let stroke_w = if neo { 1.5 } else { 1.0 };
+    let stroke_w = if neo { 2.5 } else { 1.0 };
 
     let mut visuals = Visuals::light();
     visuals.panel_fill = p.bg;
@@ -334,17 +334,17 @@ pub fn env_badge(ui: &mut Ui, env: Environment) {
     let pad = Vec2::new(7.0, 3.0);
     let desired = galley.size() + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let radius = CornerRadius::same(if neo { 3 } else { 4 });
+    let radius = CornerRadius::same(if neo { 0 } else { 4 });
     if neo {
         ui.painter()
-            .rect_filled(rect.translate(Vec2::new(1.5, 1.5)), radius, p.border);
+            .rect_filled(rect.translate(Vec2::new(2.5, 2.5)), radius, p.border);
     }
     ui.painter().rect_filled(rect, radius, bg);
     if neo {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(1.5, p.border),
+            Stroke::new(2.2, p.border),
             egui::StrokeKind::Inside,
         );
     }
@@ -353,7 +353,7 @@ pub fn env_badge(ui: &mut Ui, env: Environment) {
 
 pub fn theme_toggle_button(ui: &mut Ui) -> Response {
     let neo = is_neo();
-    let label = if neo { "BRUTAL ✦" } else { "CLEAN" };
+    let label = if neo { "BRUTAL!!" } else { "CLEAN" };
     let resp = secondary_button(ui, label);
     if resp.clicked() {
         set_theme_mode(ui.ctx(), theme_mode().toggle());
@@ -412,12 +412,12 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
     } else {
         crate::ui::fx::lerp_color(p.accent, p.accent_hover, hover_t)
     };
-    let radius = CornerRadius::same(if neo { 4 } else { 6 });
+    let radius = CornerRadius::same(if neo { 0 } else { 6 });
 
     let draw_rect = if neo {
-        // Tactile neo-brutal lift on hover, snap straight into hard shadow on press!
-        let offset = press_t * 3.0 - hover_t * 1.0 * (1.0 - press_t);
-        let shadow_off = (3.0 - press_t * 2.5 + hover_t * 1.0 * (1.0 - press_t)).max(0.0);
+        // Hard brutalist offset shadow [4,4] -> lift to [6,6] on hover -> slam to [0,0] on press!
+        let offset = press_t * 4.0 - hover_t * 1.5 * (1.0 - press_t);
+        let shadow_off = (4.0 - press_t * 4.0 + hover_t * 1.5 * (1.0 - press_t)).max(0.0);
         ui.painter().rect_filled(
             rect.translate(Vec2::splat(shadow_off)),
             radius,
@@ -441,7 +441,7 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
         ui.painter().rect_stroke(
             draw_rect,
             radius,
-            Stroke::new(2.0, p.border),
+            Stroke::new(2.6, p.border),
             egui::StrokeKind::Inside,
         );
     }
@@ -483,7 +483,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
         resp.is_pointer_button_down_on(),
         0.07,
     );
-    let radius = CornerRadius::same(if neo { 4 } else { 6 });
+    let radius = CornerRadius::same(if neo { 0 } else { 6 });
     let bg = crate::ui::fx::lerp_color(if neo { Color32::WHITE } else { p.bg }, p.hover, hover_t);
     let border = if neo {
         p.border
@@ -495,8 +495,8 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
         )
     };
     let draw_rect = if neo {
-        let offset = press_t * 2.0 - hover_t * 0.5 * (1.0 - press_t);
-        let shadow_off = (2.5 - press_t * 2.0 + hover_t * 0.5 * (1.0 - press_t)).max(0.0);
+        let offset = press_t * 3.5 - hover_t * 1.0 * (1.0 - press_t);
+        let shadow_off = (3.5 - press_t * 3.5 + hover_t * 1.0 * (1.0 - press_t)).max(0.0);
         ui.painter().rect_filled(
             rect.translate(Vec2::splat(shadow_off)),
             radius,
@@ -511,7 +511,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     ui.painter().rect_stroke(
         draw_rect,
         radius,
-        Stroke::new(if neo { 1.8 } else { 1.0 }, border),
+        Stroke::new(if neo { 2.4 } else { 1.0 }, border),
         egui::StrokeKind::Inside,
     );
     let text_pos = egui::pos2(

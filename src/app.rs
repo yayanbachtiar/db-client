@@ -203,6 +203,7 @@ pub struct DbClientApp {
     pub tables_loading: bool,
     pub tables_error: Option<String>,
     pub table_search: String,
+    pub row_search: String,
     pub focus_table_search: bool,
     pub open_tabs: Vec<String>,
     pub active_schema: String,
@@ -248,6 +249,7 @@ pub struct DbClientApp {
     pub active_sql_tab_id: u64,
     pub next_sql_tab_id: u64,
     pub sql_history: Vec<QueryHistoryItem>,
+    pub sql_history_search: String,
 
     // Connections screen state
     pub conn_form: ConnectionForm,
@@ -290,6 +292,7 @@ impl DbClientApp {
             tables_loading: false,
             tables_error: None,
             table_search: String::new(),
+            row_search: String::new(),
             focus_table_search: false,
             open_tabs: Vec::new(),
             active_schema: String::new(),
@@ -345,6 +348,7 @@ impl DbClientApp {
                 .into_iter()
                 .map(|sql| QueryHistoryItem { sql })
                 .collect(),
+            sql_history_search: String::new(),
             conn_form: ConnectionForm::default(),
             conn_url_input: String::new(),
             editing_conn_id: None,
@@ -862,6 +866,41 @@ impl DbClientApp {
         self.adding_row = true;
     }
 
+    pub fn start_duplicate_row(&mut self, row_pk: &str) {
+        if !self.can_edit_active_table() {
+            return;
+        }
+        let cols = self.active_columns();
+        let Some(pk_idx) = cols.iter().position(|c| c.is_primary_key) else {
+            return;
+        };
+        let Some(source) = self
+            .live_rows
+            .iter()
+            .find(|r| r.get(pk_idx).map(String::as_str) == Some(row_pk))
+            .cloned()
+        else {
+            return;
+        };
+        self.new_row_draft = cols
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let val = if c.is_primary_key {
+                    String::new()
+                } else {
+                    source
+                        .get(i)
+                        .filter(|v| v.as_str() != "NULL")
+                        .cloned()
+                        .unwrap_or_default()
+                };
+                (c.name.clone(), val)
+            })
+            .collect();
+        self.adding_row = true;
+    }
+
     pub fn stage_insert_row(&mut self) {
         let non_empty: Vec<(String, String)> = self
             .new_row_draft
@@ -1050,6 +1089,31 @@ impl DbClientApp {
         self.active_sql_tab_id = id;
     }
 
+    pub fn duplicate_active_sql_tab(&mut self) {
+        let src = self.active_sql_tab().clone();
+        let id = self.next_sql_tab_id;
+        self.next_sql_tab_id += 1;
+        self.sql_tabs.push(SqlTab {
+            id,
+            title: format!("Query {id}"),
+            sql: src.sql,
+            columns: src.columns,
+            rows: src.rows,
+            exec_ms: src.exec_ms,
+            running: false,
+            error: None,
+            is_live: src.is_live,
+        });
+        self.active_sql_tab_id = id;
+        self.show_toast("Tab SQL diduplikasi", false);
+    }
+
+    pub fn clear_sql_history(&mut self) {
+        self.sql_history.clear();
+        let _ = store::save_history(&[]);
+        self.show_toast("Riwayat query dibersihkan", false);
+    }
+
     pub fn close_sql_tab(&mut self, id: u64) {
         if self.sql_tabs.len() <= 1 {
             return;
@@ -1115,6 +1179,13 @@ impl DbClientApp {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::N))
         }) {
             self.set_screen(Screen::Connections);
+        } else if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::R))
+        }) {
+            if self.is_live_connection && !self.active_table.is_empty() {
+                self.pending_page_reload = true;
+                self.show_toast(format!("Merefresh '{}'...", self.active_table), false);
+            }
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
         }) {

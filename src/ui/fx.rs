@@ -71,17 +71,17 @@ pub fn engine_badge(ui: &mut Ui, kind: DbKind) {
     let pad = vec2(6.0, 2.5);
     let desired = galley.size() + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let radius = CornerRadius::same(if neo { 3 } else { 4 });
+    let radius = CornerRadius::same(if neo { 0 } else { 4 });
     if neo {
         ui.painter()
-            .rect_filled(rect.translate(vec2(1.5, 1.5)), radius, p.border);
+            .rect_filled(rect.translate(vec2(2.5, 2.5)), radius, p.border);
     }
     ui.painter().rect_filled(rect, radius, bg);
     if neo {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(1.5, p.border),
+            Stroke::new(2.2, p.border),
             egui::StrokeKind::Inside,
         );
     }
@@ -351,10 +351,10 @@ pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph:
     let painter = ui.painter();
 
     if neo {
-        let card = Rect::from_center_size(center, vec2(62.0, 56.0));
-        let radius = CornerRadius::same(6);
+        let card = Rect::from_center_size(center, vec2(74.0, 64.0));
+        let radius = CornerRadius::ZERO;
         painter.rect_filled(
-            card.translate(vec2(4.0 + pulse * 1.5, 4.0 + pulse * 1.5)),
+            card.translate(vec2(7.0 + pulse * 2.0, 7.0 + pulse * 2.0)),
             radius,
             p.border,
         );
@@ -362,14 +362,14 @@ pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph:
         painter.rect_stroke(
             card,
             radius,
-            Stroke::new(2.2, p.border),
+            Stroke::new(3.2, p.border),
             egui::StrokeKind::Inside,
         );
         painter.text(
             center,
             Align2::CENTER_CENTER,
             icon_glyph,
-            font_mono_medium(17.0),
+            font_mono_medium(20.0),
             p.text,
         );
     } else {
@@ -509,10 +509,10 @@ pub fn show_toast(
         }
     } else if neo {
         (
-            Color32::from_rgb(0x7c, 0xf3, 0xb0),
-            Color32::from_rgb(0x11, 0x11, 0x11),
-            Color32::from_rgb(0x11, 0x11, 0x11),
-            Color32::from_rgb(0x11, 0x11, 0x11),
+            Color32::from_rgb(0xa3, 0xe6, 0x35),
+            Color32::BLACK,
+            Color32::BLACK,
+            Color32::BLACK,
             "✓",
         )
     } else {
@@ -550,14 +550,14 @@ pub fn show_toast(
             let (rect, _) = ui.allocate_exact_size(vec2(box_w, box_h), egui::Sense::hover());
 
             let painter = ui.painter();
-            let radius = CornerRadius::same(if neo { 5 } else { 8 });
+            let radius = CornerRadius::same(if neo { 0 } else { 8 });
             let shadow = if neo {
-                rect.translate(vec2(4.0, 4.0))
+                rect.translate(vec2(6.0, 6.0))
             } else {
                 rect.translate(vec2(0.0, 4.0))
             };
             let shadow_c = if neo {
-                Color32::from_rgba_unmultiplied(17, 17, 17, (255.0 * alpha_f) as u8)
+                Color32::from_rgba_unmultiplied(0, 0, 0, (255.0 * alpha_f) as u8)
             } else {
                 Color32::from_rgba_unmultiplied(0, 0, 0, (44.0 * alpha_f) as u8)
             };
@@ -566,7 +566,7 @@ pub fn show_toast(
             painter.rect_stroke(
                 rect,
                 radius,
-                Stroke::new(if neo { 2.0 } else { 1.0 }, with_alpha(border_base)),
+                Stroke::new(if neo { 3.0 } else { 1.0 }, with_alpha(border_base)),
                 egui::StrokeKind::Inside,
             );
 

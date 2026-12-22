@@ -11,7 +11,7 @@ use crate::ui::fx;
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let p = palette();
     let neo = is_neo();
-    let bw = if neo { 2.0 } else { 1.0 };
+    let bw = if neo { 3.0 } else { 1.0 };
     let ctx = ui.ctx().clone();
 
     // Saved connections sidebar
@@ -75,9 +75,19 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 let mut edit_conn = None;
                 let mut delete_conn_id = None;
                 let frame = egui::Frame::NONE
-                    .fill(bg_c)
-                    .stroke(Stroke::new(if selected { 1.8 } else { bw }, border_c))
-                    .corner_radius(CornerRadius::same(if neo { 4 } else { 6 }))
+                    .fill(if neo { Color32::WHITE } else { bg_c })
+                    .stroke(Stroke::new(if neo { 2.6 } else if selected { 1.8 } else { bw }, border_c))
+                    .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                    .shadow(if neo {
+                        egui::Shadow {
+                            offset: [4, 4],
+                            blur: 0,
+                            spread: 0,
+                            color: Color32::BLACK,
+                        }
+                    } else {
+                        egui::Shadow::NONE
+                    })
                     .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());

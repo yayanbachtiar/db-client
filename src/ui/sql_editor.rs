@@ -138,7 +138,7 @@ fn highlight_sql(text: &str) -> LayoutJob {
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let p = palette();
     let neo = is_neo();
-    let bw = if neo { 2.0 } else { 1.0 };
+    let bw = if neo { 3.0 } else { 1.0 };
     let ctx = ui.ctx().clone();
     let run_shortcut = ctx.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -209,6 +209,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         app.active_sql_tab_mut().sql = formatted;
                         app.show_toast("SQL diformat", false);
                     }
+                    if secondary_button(ui, "Duplikat Tab").clicked() {
+                        app.duplicate_active_sql_tab();
+                    }
+                    if secondary_button(ui, "Kosongkan").clicked() {
+                        app.active_sql_tab_mut().sql.clear();
+                    }
                     theme_toggle_button(ui);
                     if secondary_button(ui, &shortcut_label("K")).clicked() {
                         app.toggle_palette();
@@ -228,19 +234,46 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(14, 14)),
         )
         .show(ui, |ui| {
-            ui.label(
-                RichText::new("Riwayat")
-                    .font(font_sans_semibold(13.0))
-                    .color(p.text),
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Riwayat")
+                        .font(font_sans_semibold(13.0))
+                        .color(p.text),
+                );
+                if !app.sql_history.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if link_button(ui, "Bersihkan").clicked() {
+                            app.clear_sql_history();
+                        }
+                    });
+                }
+            });
+            ui.add_space(6.0);
+            ui.add(
+                TextEdit::singleline(&mut app.sql_history_search)
+                    .hint_text("Cari riwayat...")
+                    .font(font_mono(11.5))
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(8, 5)),
             );
             ui.add_space(10.0);
 
-            let items = app.sql_history.clone();
+            let hq = app.sql_history_search.trim().to_lowercase();
+            let items: Vec<_> = app
+                .sql_history
+                .iter()
+                .filter(|it| hq.is_empty() || it.sql.to_lowercase().contains(&hq))
+                .cloned()
+                .collect();
             if items.is_empty() {
                 ui.label(
-                    RichText::new("Belum ada riwayat query.")
-                        .font(font_sans_medium(12.0))
-                        .color(p.muted),
+                    RichText::new(if hq.is_empty() {
+                        "Belum ada riwayat query."
+                    } else {
+                        "Tidak ada riwayat cocok."
+                    })
+                    .font(font_sans_medium(12.0))
+                    .color(p.muted),
                 );
             } else {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -477,6 +510,56 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             if add_new {
                 app.new_sql_tab();
             }
+
+            // Quick SQL snippet pills bar
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(1.0, p.border_subtle))
+                .inner_margin(Margin::symmetric(16, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("Snippet:")
+                                .font(font_sans_semibold(11.0))
+                                .color(p.secondary),
+                        );
+                        let is_mysql = conn_opt
+                            .as_ref()
+                            .is_some_and(|c| c.kind == crate::driver::DbKind::Mysql);
+                        let tbl = if app.active_table.is_empty() {
+                            "users"
+                        } else {
+                            &app.active_table
+                        };
+                        let snippets = [
+                            ("SELECT *", format!("SELECT * FROM {tbl} LIMIT 50;")),
+                            ("COUNT", format!("SELECT COUNT(*) AS total FROM {tbl};")),
+                            (
+                                "TABLES",
+                                if is_mysql {
+                                    "SHOW TABLES;".to_string()
+                                } else {
+                                    "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public';".to_string()
+                                },
+                            ),
+                            (
+                                "VERSION",
+                                if is_mysql {
+                                    "SELECT VERSION();".to_string()
+                                } else {
+                                    "SELECT version();".to_string()
+                                },
+                            ),
+                        ];
+                        for (lbl, sql) in snippets {
+                            if link_button(ui, lbl).clicked() {
+                                app.active_sql_tab_mut().sql = sql;
+                                app.show_toast(format!("Snippet {lbl} dimasukkan"), false);
+                            }
+                        }
+                    });
+                });
 
             // Editor box
             let editor_h = 200.0;

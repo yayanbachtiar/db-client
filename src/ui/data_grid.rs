@@ -14,7 +14,7 @@ use crate::ui::fx;
 pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     let p = palette();
     let neo = is_neo();
-    let bw = if neo { 2.0 } else { 1.0 };
+    let bw = if neo { 3.0 } else { 1.0 };
     let ctx = ui.ctx().clone();
     // Handle Cmd+S commit shortcut on the data grid.
     let commit_pressed = ctx.input_mut(|i| {
@@ -289,7 +289,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
         app.page = total_pages;
     }
     let start_idx = (app.page - 1) * page_size;
-    let visible_rows = display_rows;
+    let row_q = app.row_search.trim().to_lowercase();
+    let visible_rows: Vec<(String, Vec<String>)> = if row_q.is_empty() {
+        display_rows
+    } else {
+        display_rows
+            .into_iter()
+            .filter(|(_, vals)| vals.iter().any(|v| v.to_lowercase().contains(&row_q)))
+            .collect()
+    };
     let shown_count = visible_rows.len();
 
     egui::Panel::bottom("grid_footer")
@@ -837,6 +845,38 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         }
 
                         if app.is_live_connection && !active_cols.is_empty() {
+                            ui.add(
+                                TextEdit::singleline(&mut app.row_search)
+                                    .hint_text("Cari cepat...")
+                                    .font(font_mono(11.5))
+                                    .desired_width(126.0)
+                                    .margin(Margin::symmetric(8, 4)),
+                            );
+                            if secondary_button(ui, "Refresh").clicked() {
+                                app.pending_page_reload = true;
+                                app.show_toast(
+                                    format!("Merefresh '{}'...", app.active_table),
+                                    false,
+                                );
+                            }
+                            if let Some(sel_pk) = app.selected_row_pk.clone() {
+                                if app.can_edit_active_table()
+                                    && secondary_button(ui, "Duplikat").clicked()
+                                {
+                                    app.start_duplicate_row(&sel_pk);
+                                }
+                                if secondary_button(ui, "Salin Row").clicked() {
+                                    if let Some((_, row_vals)) =
+                                        visible_rows.iter().find(|(pk, _)| pk == &sel_pk)
+                                    {
+                                        ctx.copy_text(fx::format_json(
+                                            &active_cols,
+                                            std::slice::from_ref(row_vals),
+                                        ));
+                                        app.show_toast("1 baris disalin sebagai JSON", false);
+                                    }
+                                }
+                            }
                             let data_lbl = if app.grid_view_mode == GridViewMode::Data {
                                 "● Data"
                             } else {

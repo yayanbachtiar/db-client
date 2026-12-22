@@ -170,13 +170,13 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                 p.bg.b(),
                 (255.0 * enter_t) as u8,
             );
-            let modal_radius = CornerRadius::same(if neo { 6 } else { 10 });
+            let modal_radius = CornerRadius::same(if neo { 0 } else { 10 });
             let modal_shadow = if neo {
                 egui::Shadow {
-                    offset: [6, 6],
+                    offset: [9, 9],
                     blur: 0,
                     spread: 0,
-                    color: Color32::from_rgba_unmultiplied(17, 17, 17, (255.0 * enter_t) as u8),
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, (255.0 * enter_t) as u8),
                 }
             } else {
                 egui::Shadow {
@@ -189,7 +189,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
             egui::Frame::NONE
                 .fill(card_bg)
                 .stroke(Stroke::new(
-                    if neo { 2.2 } else { 1.0 },
+                    if neo { 3.2 } else { 1.0 },
                     if neo { p.border } else { Color32::from_rgb(0xd5, 0xdb, 0xe5) },
                 ))
                 .corner_radius(modal_radius)
