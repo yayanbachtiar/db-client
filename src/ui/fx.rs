@@ -607,6 +607,172 @@ pub fn show_toast(
     false
 }
 
+/// Returns a warning reason if SQL looks destructive (DROP, TRUNCATE, DELETE/UPDATE without WHERE).
+pub fn destructive_sql_reason(sql: &str) -> Option<&'static str> {
+    let upper = sql.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("DROP SCHEMA") {
+        Some("Perintah DROP dapat menghapus objek database secara permanen.")
+    } else if upper.contains("TRUNCATE ") {
+        Some("Perintah TRUNCATE akan mengosongkan seluruh isi tabel.")
+    } else if upper.starts_with("DELETE ") && !upper.contains(" WHERE ") {
+        Some("DELETE tanpa WHERE akan menghapus SEMUA baris di tabel.")
+    } else if upper.starts_with("UPDATE ") && !upper.contains(" WHERE ") {
+        Some("UPDATE tanpa WHERE akan mengubah SEMUA baris di tabel.")
+    } else {
+        None
+    }
+}
+
+/// Computes quick summary stats for a column across loaded rows.
+pub fn compute_column_stats(rows: &[Vec<String>], col_idx: usize) -> String {
+    let total = rows.len();
+    let mut nulls = 0usize;
+    let mut nums = Vec::new();
+    for r in rows {
+        match r.get(col_idx).map(String::as_str) {
+            None | Some("NULL") => nulls += 1,
+            Some(v) => {
+                if let Ok(n) = v.parse::<f64>()
+                    && n.is_finite()
+                {
+                    nums.push(n);
+                }
+            }
+        }
+    }
+    if !nums.is_empty() {
+        let sum: f64 = nums.iter().sum();
+        let min = nums.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = nums.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let avg = sum / nums.len() as f64;
+        format!("n={total} · null={nulls} · min={min:.2} · max={max:.2} · avg={avg:.2} · sum={sum:.2}")
+    } else {
+        format!("n={total} · null={nulls} · non-null={}", total.saturating_sub(nulls))
+    }
+}
+
+/// Generates a clean `CREATE TABLE` DDL skeleton from live column metadata.
+pub fn generate_create_table_ddl(
+    schema: &str,
+    table: &str,
+    columns: &[crate::driver::ColumnInfo],
+) -> String {
+    let lines: Vec<String> = columns
+        .iter()
+        .map(|c| {
+            if c.is_primary_key {
+                format!("  {} {} PRIMARY KEY", c.name, c.data_type)
+            } else {
+                format!("  {} {}", c.name, c.data_type)
+            }
+        })
+        .collect();
+    format!("CREATE TABLE {schema}.{table} (\n{}\n);\n", lines.join(",\n"))
+}
+
+/// Renders a crisp destructive SQL safety confirmation modal.
+/// Returns `Some(true)` if user confirms execution, `Some(false)` if cancelled.
+pub fn show_destructive_sql_modal(
+    ctx: &Context,
+    sql: &str,
+    reason: &str,
+) -> Option<bool> {
+    let p = palette();
+    let neo = is_neo();
+    let screen = ctx.content_rect();
+    let mut decision = None;
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return Some(false);
+    }
+
+    egui::Area::new(Id::unique("danger_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
+            if resp.clicked() {
+                decision = Some(false);
+            }
+        });
+
+    egui::Area::new(Id::unique("danger_modal"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.center())
+        .pivot(Align2::CENTER_CENTER)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(if neo {
+                    Color32::from_rgb(0xff, 0xe4, 0xe6)
+                } else {
+                    p.bg
+                })
+                .stroke(Stroke::new(if neo { 3.5 } else { 1.5 }, Color32::from_rgb(0xdc, 0x26, 0x26)))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .shadow(if neo {
+                    egui::Shadow {
+                        offset: [8, 8],
+                        blur: 0,
+                        spread: 0,
+                        color: Color32::BLACK,
+                    }
+                } else {
+                    egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 70),
+                    }
+                })
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    ui.label(
+                        egui::RichText::new("⚠ Konfirmasi Query Berbahaya")
+                            .font(font_sans_semibold(15.5))
+                            .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(reason)
+                            .font(font_sans_medium(12.5))
+                            .color(p.text),
+                    );
+                    ui.add_space(10.0);
+                    let preview: String = sql.chars().take(240).collect();
+                    egui::Frame::NONE
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.5, p.border))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new(preview)
+                                    .font(font_mono_medium(11.5))
+                                    .color(p.text),
+                            );
+                        });
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if crate::theme::primary_button(ui, "Tetap Jalankan").clicked() {
+                            decision = Some(true);
+                        }
+                        if crate::theme::secondary_button(ui, "Batalkan").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+        });
+
+    decision
+}
+
 /// Formats rows and columns as SQL `INSERT INTO ... VALUES (...);` statements.
 pub fn format_sql_inserts(
     table: &str,

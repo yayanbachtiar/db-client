@@ -270,7 +270,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     });
                 }
                 if let Some(n) = remove_saved {
-                    app.saved_queries.retain(|(name, _)| name != &n);
+                    app.remove_saved_query(&n);
                 }
             }
             ui.add_space(12.0);

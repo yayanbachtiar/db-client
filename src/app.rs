@@ -256,6 +256,7 @@ pub struct DbClientApp {
     pub sql_history_search: String,
     pub saved_queries: Vec<(String, String)>, // (name, sql)
     pub save_query_name: String,
+    pub pending_dangerous_sql: Option<(String, String)>, // (sql, reason)
 
     // Connections screen state
     pub conn_form: ConnectionForm,
@@ -359,8 +360,9 @@ impl DbClientApp {
                 .map(|sql| QueryHistoryItem { sql })
                 .collect(),
             sql_history_search: String::new(),
-            saved_queries: Vec::new(),
+            saved_queries: store::load_saved_queries().unwrap_or_default(),
             save_query_name: String::new(),
+            pending_dangerous_sql: None,
             conn_form: ConnectionForm::default(),
             conn_url_input: String::new(),
             editing_conn_id: None,
@@ -783,8 +785,14 @@ impl DbClientApp {
         };
         self.saved_queries.retain(|(n, _)| n != &name);
         self.saved_queries.insert(0, (name.clone(), sql));
+        let _ = store::save_saved_queries(&self.saved_queries);
         self.save_query_name.clear();
         self.show_toast(format!("Tersimpan: '{name}'"), false);
+    }
+
+    pub fn remove_saved_query(&mut self, name: &str) {
+        self.saved_queries.retain(|(n, _)| n != name);
+        let _ = store::save_saved_queries(&self.saved_queries);
     }
 
     pub fn select_table(&mut self, table: &str) {
@@ -1192,6 +1200,14 @@ impl DbClientApp {
     }
 
     pub fn run_sql_text(&mut self, ctx: &Context, sql_raw: String) {
+        if let Some(reason) = ui::fx::destructive_sql_reason(&sql_raw) {
+            self.pending_dangerous_sql = Some((sql_raw, reason.to_string()));
+            return;
+        }
+        self.execute_sql_confirmed(ctx, sql_raw);
+    }
+
+    pub fn execute_sql_confirmed(&mut self, ctx: &Context, sql_raw: String) {
         let tab_id = self.active_sql_tab().id;
         let compact = sql_raw.split_whitespace().collect::<Vec<_>>().join(" ");
         if compact.is_empty() {
@@ -1403,6 +1419,16 @@ impl App for DbClientApp {
 
         // Keyboard shortcuts cheat-sheet overlay (Cmd+/)
         ui::fx::show_shortcuts_modal(&ctx, &mut self.show_shortcuts_modal);
+
+        // Destructive SQL confirmation guard modal
+        if let Some((sql, reason)) = self.pending_dangerous_sql.clone()
+            && let Some(confirmed) = ui::fx::show_destructive_sql_modal(&ctx, &sql, &reason)
+        {
+            self.pending_dangerous_sql = None;
+            if confirmed {
+                self.execute_sql_confirmed(&ctx, sql);
+            }
+        }
 
         // Celebratory sparkle burst on successful commit / connect
         if let Some(at) = self.sparkle_at {

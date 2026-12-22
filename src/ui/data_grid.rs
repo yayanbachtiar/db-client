@@ -562,6 +562,19 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             .font(font_mono_medium(11.5))
                             .color(p.secondary),
                     );
+                    if let Some(col_idx) = app.active_columns().iter().position(|c| c.name == col) {
+                        let raw_rows: Vec<Vec<String>> = app
+                            .patched_live_rows()
+                            .into_iter()
+                            .map(|(_, r)| r)
+                            .collect();
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(fx::compute_column_stats(&raw_rows, col_idx))
+                                .font(font_mono(10.5))
+                                .color(p.muted),
+                        );
+                    }
                     ui.add_space(8.0);
 
                     let mut draft = val.clone();
@@ -601,6 +614,38 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         if can_edit && primary_button(ui, "Terapkan").clicked() {
                             app.stage_edit(&pk, &col, &draft);
                             app.show_toast(format!("Perubahan '{col}' masuk staging"), false);
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if link_button(ui, "UPDATE SQL").clicked() {
+                            let pk_col = app
+                                .active_columns()
+                                .iter()
+                                .find(|c| c.is_primary_key)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| "id".into());
+                            let val_esc = draft.replace('\'', "''");
+                            let sql = format!(
+                                "UPDATE {} SET {col} = '{val_esc}' WHERE {pk_col} = {pk};",
+                                app.active_table
+                            );
+                            ctx.copy_text(sql);
+                            app.show_toast("UPDATE SQL disalin", false);
+                        }
+                        if link_button(ui, "DELETE SQL").clicked() {
+                            let pk_col = app
+                                .active_columns()
+                                .iter()
+                                .find(|c| c.is_primary_key)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_else(|| "id".into());
+                            let sql = format!(
+                                "DELETE FROM {} WHERE {pk_col} = {pk};",
+                                app.active_table
+                            );
+                            ctx.copy_text(sql);
+                            app.show_toast("DELETE SQL disalin", false);
                         }
                     });
                 } else {
@@ -1144,16 +1189,29 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 12))
                     .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!(
-                                "Struktur Tabel: {}.{} ({} kolom)",
-                                app.active_schema,
-                                app.active_table,
-                                cols.len()
-                            ))
-                            .font(font_sans_semibold(13.5))
-                            .color(p.text),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Struktur Tabel: {}.{} ({} kolom)",
+                                    app.active_schema,
+                                    app.active_table,
+                                    cols.len()
+                                ))
+                                .font(font_sans_semibold(13.5))
+                                .color(p.text),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if secondary_button(ui, "Salin CREATE DDL").clicked() {
+                                    let ddl = fx::generate_create_table_ddl(
+                                        &app.active_schema,
+                                        &app.active_table,
+                                        cols,
+                                    );
+                                    ctx.copy_text(ddl);
+                                    app.show_toast("CREATE TABLE DDL disalin", false);
+                                }
+                            });
+                        });
                         ui.add_space(10.0);
                         TableBuilder::new(ui)
                             .striped(false)
