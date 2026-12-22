@@ -607,6 +607,147 @@ pub fn show_toast(
     false
 }
 
+/// Formats rows and columns as SQL `INSERT INTO ... VALUES (...);` statements.
+pub fn format_sql_inserts(
+    table: &str,
+    columns: &[crate::driver::ColumnInfo],
+    rows: &[Vec<String>],
+) -> String {
+    let col_list = columns
+        .iter()
+        .map(|c| c.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::new();
+    for row in rows {
+        let vals = columns
+            .iter()
+            .enumerate()
+            .map(|(idx, col)| {
+                let raw = row.get(idx).map(String::as_str).unwrap_or("NULL");
+                if raw == "NULL" {
+                    "NULL".to_string()
+                } else if col.is_numeric && raw.parse::<f64>().is_ok() {
+                    raw.to_string()
+                } else {
+                    format!("'{}'", raw.replace('\'', "''"))
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(&format!("INSERT INTO {table} ({col_list}) VALUES ({vals});\n"));
+    }
+    out
+}
+
+/// Renders a crisp keyboard shortcuts cheat-sheet overlay (`Cmd+/`).
+pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        return;
+    }
+    let p = palette();
+    let neo = is_neo();
+    let screen = ctx.content_rect();
+    let mut close = false;
+
+    egui::Area::new(Id::unique("shortcuts_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 95),
+            );
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    egui::Area::new(Id::unique("shortcuts_modal"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.center())
+        .pivot(Align2::CENTER_CENTER)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(Stroke::new(if neo { 3.0 } else { 1.0 }, p.border))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .shadow(if neo {
+                    egui::Shadow {
+                        offset: [8, 8],
+                        blur: 0,
+                        spread: 0,
+                        color: Color32::BLACK,
+                    }
+                } else {
+                    egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 60),
+                    }
+                })
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Shortcut Keyboard")
+                                .font(font_sans_semibold(15.0))
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::theme::link_button(ui, "×").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    for (keys, desc) in [
+                        ("Cmd+K", "Buka Command Palette"),
+                        ("Cmd+P", "Cari tabel di sidebar"),
+                        ("Cmd+E", "Buka SQL Editor"),
+                        ("Cmd+N", "Buka halaman Koneksi"),
+                        ("Cmd+R", "Refresh tabel aktif"),
+                        ("Cmd+S", "Commit perubahan staging"),
+                        ("Cmd+Enter", "Jalankan query SQL"),
+                        ("Cmd+/", "Tampilkan cheat-sheet ini"),
+                        ("Double-Click", "Edit nilai sel inline"),
+                        ("Right-Click", "Salin nilai sel + toast"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(keys)
+                                    .font(font_mono_medium(11.5))
+                                    .color(p.text),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(desc)
+                                            .font(font_sans_medium(12.0))
+                                            .color(p.secondary),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        });
+
+    if close {
+        *open = false;
+    }
+}
+
 /// Formats rows and columns as RFC-4180 CSV text.
 pub fn format_csv(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -> String {
     fn escape_csv(val: &str) -> String {

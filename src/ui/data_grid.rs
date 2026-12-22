@@ -96,6 +96,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;
+                    if secondary_button(ui, "?").clicked() {
+                        app.show_shortcuts_modal = !app.show_shortcuts_modal;
+                    }
                     theme_toggle_button(ui);
                     if secondary_button(ui, &shortcut_label("K")).clicked() {
                         app.toggle_palette();
@@ -282,7 +285,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     let is_live = app.is_live_connection;
     let active_cols = app.active_columns();
     let display_rows = app.patched_live_rows();
-    let page_size = 50usize;
+    let page_size = app.page_size;
     let has_more = display_rows.len() == page_size;
     let total_pages = if has_more { app.page + 1 } else { app.page.max(1) };
     if app.page > total_pages {
@@ -352,6 +355,21 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             .font(font_sans_medium(12.0))
                             .color(p.secondary),
                     );
+                    ui.add_space(10.0);
+                    for sz in [100usize, 50, 25] {
+                        let lbl = if app.page_size == sz {
+                            format!("[{sz}]")
+                        } else {
+                            sz.to_string()
+                        };
+                        if link_button(ui, &lbl).clicked() && app.page_size != sz {
+                            app.page_size = sz;
+                            app.page = 1;
+                            if is_live {
+                                app.pending_page_reload = true;
+                            }
+                        }
+                    }
                     if ui
                         .add_enabled(
                             app.page > 1 && !app.page_loading,
@@ -658,15 +676,37 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             );
                             if dirty {
                                 ui.painter().circle_filled(
-                                    egui::pos2(rect.right() - 14.0, rect.center().y),
+                                    egui::pos2(rect.right() - 28.0, rect.center().y),
                                     3.2,
                                     Color32::from_rgb(0xd9, 0x77, 0x06),
                                 );
                             }
+                            let close_rect = egui::Rect::from_center_size(
+                                egui::pos2(rect.right() - 12.0, rect.center().y),
+                                Vec2::splat(16.0),
+                            );
+                            let close_resp = ui.interact(
+                                close_rect,
+                                Id::unique(("close_grid_tab", &tab)),
+                                Sense::click(),
+                            );
+                            ui.painter().text(
+                                close_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "×",
+                                font_sans_medium(13.0),
+                                if close_resp.hovered() {
+                                    p.text
+                                } else {
+                                    p.muted
+                                },
+                            );
                             if active {
                                 active_tab_span = Some((rect.left(), rect.right()));
                             }
-                            if resp.clicked() {
+                            if close_resp.clicked() {
+                                app.close_table_tab(&tab);
+                            } else if resp.clicked() {
                                 app.select_table(&tab);
                             }
                         }
@@ -911,6 +951,27 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                     false,
                                 );
                             }
+                            if secondary_button(ui, "SQL").clicked() {
+                                let raw_rows: Vec<Vec<String>> =
+                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
+                                ctx.copy_text(fx::format_sql_inserts(
+                                    &app.active_table,
+                                    &active_cols,
+                                    &raw_rows,
+                                ));
+                                app.show_toast(
+                                    format!("{} INSERT SQL disalin", raw_rows.len()),
+                                    false,
+                                );
+                            }
+                            let col_lbl = if app.show_col_picker {
+                                "● Kolom"
+                            } else {
+                                "Kolom"
+                            };
+                            if secondary_button(ui, col_lbl).clicked() {
+                                app.show_col_picker = !app.show_col_picker;
+                            }
                             let insp_lbl = if app.show_inspector {
                                 "● Inspector"
                             } else {
@@ -938,6 +999,39 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         }
                     });
                 });
+
+            // Column Visibility Picker inline strip
+            if app.show_col_picker && !active_cols.is_empty() {
+                egui::Frame::NONE
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1.5, p.border))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                            ui.label(
+                                RichText::new("Kolom:")
+                                    .font(font_sans_semibold(11.5))
+                                    .color(p.text),
+                            );
+                            for col in &active_cols {
+                                let mut visible = !app.hidden_columns.contains(&col.name);
+                                if ui.checkbox(&mut visible, col.name.as_str()).changed() {
+                                    if visible {
+                                        app.hidden_columns.remove(&col.name);
+                                    } else if app.hidden_columns.len() + 1 < active_cols.len() {
+                                        app.hidden_columns.insert(col.name.clone());
+                                    }
+                                }
+                            }
+                            if !app.hidden_columns.is_empty()
+                                && link_button(ui, "Tampilkan semua").clicked()
+                            {
+                                app.hidden_columns.clear();
+                            }
+                        });
+                    });
+            }
 
             // Inline Insert New Row form card
             if app.adding_row {
@@ -1137,8 +1231,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 return;
             }
 
-            let cols = active_cols;
-            if cols.is_empty() {
+            let visible_col_pairs: Vec<(usize, &crate::driver::ColumnInfo)> = active_cols
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| !app.hidden_columns.contains(&c.name))
+                .collect();
+            let cols = &active_cols;
+            if visible_col_pairs.is_empty() {
                 return;
             }
             let pk_col = cols
@@ -1156,7 +1255,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             let selected_row = app.selected_row_pk.clone();
 
             let available_w = ui.available_width();
-            let col_w = (available_w / cols.len() as f32).max(110.0);
+            let col_w = (available_w / visible_col_pairs.len() as f32).max(110.0);
 
             egui::ScrollArea::horizontal().show(ui, |ui| {
                 let mut builder = TableBuilder::new(ui)
@@ -1164,7 +1263,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     .resizable(true)
                     .cell_layout(Layout::left_to_right(Align::Center));
 
-                for idx in 0..cols.len() {
+                for idx in 0..visible_col_pairs.len() {
                     let initial = if idx == 0 {
                         (col_w * 0.65).max(86.0)
                     } else {
@@ -1175,7 +1274,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                 builder
                     .header(34.0, |mut header| {
-                        for col in &cols {
+                        for (_, col) in &visible_col_pairs {
                             header.col(|ui| {
                                 let is_sorted = app.sort_column.as_deref() == Some(&col.name);
                                 let arrow = if is_sorted {
@@ -1227,7 +1326,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             );
                             let (row_pk, values) = &page_rows[row_idx];
                             let is_row_selected = selected_row.as_deref() == Some(row_pk.as_str());
-                            for (col_idx, col) in cols.iter().enumerate() {
+                            for &(col_idx, col) in &visible_col_pairs {
                                 let val = values.get(col_idx).map(String::as_str).unwrap_or("");
                                 let is_pending = app.has_pending_edit(row_pk, &col.name);
                                 let is_editing = app

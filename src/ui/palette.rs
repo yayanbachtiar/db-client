@@ -16,6 +16,9 @@ enum PaletteAction {
     ConnectSaved(String),
     RefreshActiveTable,
     ToggleTheme,
+    ToggleInspector,
+    ToggleStructureView,
+    ToggleShortcuts,
 }
 
 struct PaletteItem {
@@ -73,6 +76,24 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         label: format!("Ganti tema ke {}", theme_mode().toggle().label()),
         hint: "Theme".into(),
         action: PaletteAction::ToggleTheme,
+    });
+    items.push(PaletteItem {
+        category: "Aksi",
+        label: "Toggle Cell Inspector".into(),
+        hint: "Panel".into(),
+        action: PaletteAction::ToggleInspector,
+    });
+    items.push(PaletteItem {
+        category: "Aksi",
+        label: "Toggle tampilan Data / Structure".into(),
+        hint: "Schema".into(),
+        action: PaletteAction::ToggleStructureView,
+    });
+    items.push(PaletteItem {
+        category: "Bantuan",
+        label: "Shortcut Keyboard".into(),
+        hint: "Cmd+/".into(),
+        action: PaletteAction::ToggleShortcuts,
     });
     if app.is_live_connection && !app.active_table.is_empty() {
         items.push(PaletteItem {
@@ -385,6 +406,20 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                 let next = theme_mode().toggle();
                 set_theme_mode(ctx, next);
                 app.show_toast(format!("Tema: {}", next.label()), false);
+            }
+            PaletteAction::ToggleInspector => {
+                app.set_screen(Screen::DataGrid);
+                app.show_inspector = !app.show_inspector;
+            }
+            PaletteAction::ToggleStructureView => {
+                app.set_screen(Screen::DataGrid);
+                app.grid_view_mode = match app.grid_view_mode {
+                    crate::app::GridViewMode::Data => crate::app::GridViewMode::Structure,
+                    crate::app::GridViewMode::Structure => crate::app::GridViewMode::Data,
+                };
+            }
+            PaletteAction::ToggleShortcuts => {
+                app.show_shortcuts_modal = !app.show_shortcuts_modal;
             }
         }
     }

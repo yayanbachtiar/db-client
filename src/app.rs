@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
@@ -223,6 +223,10 @@ pub struct DbClientApp {
     pub sort_column: Option<String>,
     pub sort_desc: bool,
     pub page: usize,
+    pub page_size: usize,
+    pub hidden_columns: HashSet<String>,
+    pub show_col_picker: bool,
+    pub show_shortcuts_modal: bool,
     pub pending_edits: Vec<PendingEdit>,
     pub pending_deletes: Vec<(String, String, String)>, // (table, pk_col, pk_val)
     pub pending_inserts: Vec<(String, Vec<(String, String)>)>, // (table, [(col, val)])
@@ -250,6 +254,8 @@ pub struct DbClientApp {
     pub next_sql_tab_id: u64,
     pub sql_history: Vec<QueryHistoryItem>,
     pub sql_history_search: String,
+    pub saved_queries: Vec<(String, String)>, // (name, sql)
+    pub save_query_name: String,
 
     // Connections screen state
     pub conn_form: ConnectionForm,
@@ -312,6 +318,10 @@ impl DbClientApp {
             sort_column: None,
             sort_desc: false,
             page: 1,
+            page_size: 50,
+            hidden_columns: HashSet::new(),
+            show_col_picker: false,
+            show_shortcuts_modal: false,
             pending_edits: Vec::new(),
             pending_deletes: Vec::new(),
             pending_inserts: Vec::new(),
@@ -349,6 +359,8 @@ impl DbClientApp {
                 .map(|sql| QueryHistoryItem { sql })
                 .collect(),
             sql_history_search: String::new(),
+            saved_queries: Vec::new(),
+            save_query_name: String::new(),
             conn_form: ConnectionForm::default(),
             conn_url_input: String::new(),
             editing_conn_id: None,
@@ -562,8 +574,8 @@ impl DbClientApp {
             } else {
                 SortDirection::Asc
             },
-            limit: 50,
-            offset: ((self.page.saturating_sub(1)) * 50) as i64,
+            limit: self.page_size as i64,
+            offset: ((self.page.saturating_sub(1)) * self.page_size) as i64,
         };
         self.page_loading = true;
         self.page_error = None;
@@ -730,12 +742,59 @@ impl DbClientApp {
         self.live_columns.clone()
     }
 
+    pub fn visible_columns(&self) -> Vec<(usize, ColumnInfo)> {
+        self.live_columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !self.hidden_columns.contains(&c.name))
+            .map(|(i, c)| (i, c.clone()))
+            .collect()
+    }
+
+    pub fn close_table_tab(&mut self, table: &str) {
+        if let Some(pos) = self.open_tabs.iter().position(|t| t == table) {
+            self.open_tabs.remove(pos);
+            if self.active_table == table {
+                if let Some(next) = self
+                    .open_tabs
+                    .get(pos.min(self.open_tabs.len().saturating_sub(1)))
+                    .cloned()
+                {
+                    self.select_table(&next);
+                } else {
+                    self.active_table.clear();
+                    self.live_columns.clear();
+                    self.live_rows.clear();
+                }
+            }
+        }
+    }
+
+    pub fn save_current_query(&mut self) {
+        let sql = self.active_sql_tab().sql.trim().to_string();
+        if sql.is_empty() {
+            self.show_toast("Editor SQL masih kosong", true);
+            return;
+        }
+        let name = if self.save_query_name.trim().is_empty() {
+            format!("Query #{}", self.saved_queries.len() + 1)
+        } else {
+            self.save_query_name.trim().to_string()
+        };
+        self.saved_queries.retain(|(n, _)| n != &name);
+        self.saved_queries.insert(0, (name.clone(), sql));
+        self.save_query_name.clear();
+        self.show_toast(format!("Tersimpan: '{name}'"), false);
+    }
+
     pub fn select_table(&mut self, table: &str) {
         if let Some(info) = self.tables.iter().find(|t| t.name == table) {
             self.active_schema = info.schema.clone();
         }
         self.active_table = table.to_string();
         self.page = 1;
+        self.hidden_columns.clear();
+        self.show_col_picker = false;
         self.editing_cell = None;
         self.selected_row_pk = None;
         self.inspected_cell = None;
@@ -1172,6 +1231,10 @@ impl DbClientApp {
         }) {
             self.toggle_palette();
         } else if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Slash))
+        }) {
+            self.show_shortcuts_modal = !self.show_shortcuts_modal;
+        } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::E))
         }) {
             self.set_screen(Screen::SqlEditor);
@@ -1337,6 +1400,9 @@ impl App for DbClientApp {
 
         // TablePlus-style animated Cmd+K Command Palette
         ui::palette::show(self, &ctx);
+
+        // Keyboard shortcuts cheat-sheet overlay (Cmd+/)
+        ui::fx::show_shortcuts_modal(&ctx, &mut self.show_shortcuts_modal);
 
         // Celebratory sparkle burst on successful commit / connect
         if let Some(at) = self.sparkle_at {

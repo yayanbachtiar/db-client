@@ -234,6 +234,47 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(14, 14)),
         )
         .show(ui, |ui| {
+            // Bookmark / Saved Queries section
+            ui.label(
+                RichText::new("Tersimpan")
+                    .font(font_sans_semibold(13.0))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.add(
+                    TextEdit::singleline(&mut app.save_query_name)
+                        .hint_text("Nama bookmark...")
+                        .font(font_mono(11.0))
+                        .desired_width(160.0)
+                        .margin(Margin::symmetric(8, 5)),
+                );
+                if secondary_button(ui, "Simpan").clicked() {
+                    app.save_current_query();
+                }
+            });
+            if !app.saved_queries.is_empty() {
+                ui.add_space(6.0);
+                let saved_clone = app.saved_queries.clone();
+                let mut remove_saved = None;
+                for (name, sql) in saved_clone {
+                    ui.horizontal(|ui| {
+                        if link_button(ui, &name).clicked() {
+                            app.active_sql_tab_mut().sql = sql;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if link_button(ui, "×").clicked() {
+                                remove_saved = Some(name.clone());
+                            }
+                        });
+                    });
+                }
+                if let Some(n) = remove_saved {
+                    app.saved_queries.retain(|(name, _)| name != &n);
+                }
+            }
+            ui.add_space(12.0);
+
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Riwayat")
@@ -680,6 +721,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     );
                                 });
                             if !rows.is_empty() {
+                                if link_button(ui, "SQL").clicked() {
+                                    let tbl = if app.active_table.is_empty() {
+                                        "query_result"
+                                    } else {
+                                        &app.active_table
+                                    };
+                                    ctx.copy_text(fx::format_sql_inserts(tbl, &cols, &rows));
+                                    app.show_toast(
+                                        format!("{} INSERT SQL disalin", rows.len()),
+                                        false,
+                                    );
+                                }
                                 if link_button(ui, "JSON").clicked() {
                                     ctx.copy_text(fx::format_json(&cols, &rows));
                                     app.show_toast(
