@@ -1,0 +1,61 @@
+[package]
+name = "db-client"
+version = "0.1.0"
+edition = "2024"
+description = "Fast, native PostgreSQL desktop client built with Rust and egui"
+authors = ["yayanbachtiar"]
+
+[lib]
+name = "db_client"
+path = "src/lib.rs"
+
+[[bin]]
+name = "db-client"
+path = "src/main.rs"
+
+[dependencies]
+async-trait = "0.1"
+chrono = "0.4"
+directories = "6.0"
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "links",
+    "wayland",
+    "x11",
+] }
+egui = "0.38.1"
+egui_extras = { version = "0.38.1", default-features = false }
+keyring-core = "1.1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "postgres",
+    "tls-rustls-ring-native-roots",
+    "json",
+    "uuid",
+    "chrono",
+] }
+thiserror = "2.0"
+tokio = { version = "1.55", features = ["macros", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1.29", features = ["v4"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.2", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus-secret-service-keyring-store = { version = "1.0.1", features = ["rt-tokio-crypto-rust"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-native-keyring-store = { version = "1.1", default-features = false }
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
