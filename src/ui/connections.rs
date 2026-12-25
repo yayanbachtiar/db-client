@@ -3,15 +3,16 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke
 use crate::app::{ConnFeedback, DbClientApp, Screen};
 use crate::driver::{DbKind, Environment};
 use crate::theme::{
-    env_badge, font_mono, font_sans_medium, font_sans_semibold, is_neo, link_button, palette,
-    primary_button_busy, secondary_button, theme_toggle_button,
+    border_width, control_h, density_toggle_button, env_badge, font, font_mono, font_sans_medium,
+    font_sans_semibold, is_neo, link_button, palette, primary_button_busy, secondary_button, size,
+    stroke, theme_toggle_button,
 };
 use crate::ui::fx;
 
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let p = palette();
     let neo = is_neo();
-    let bw = if neo { 3.0 } else { 1.0 };
+    let bw = border_width();
     let ctx = ui.ctx().clone();
 
     // Saved connections sidebar
@@ -30,7 +31,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     app.set_screen(Screen::DataGrid);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     theme_toggle_button(ui);
+                    density_toggle_button(ui);
                 });
             });
             ui.add_space(16.0);
@@ -76,11 +79,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 let mut delete_conn_id = None;
                 let frame = egui::Frame::NONE
                     .fill(if neo { Color32::WHITE } else { bg_c })
-                    .stroke(Stroke::new(if neo { 2.6 } else if selected { 1.8 } else { bw }, border_c))
+                    .stroke(Stroke::new(bw, border_c))
                     .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
                     .shadow(if neo {
                         egui::Shadow {
-                            offset: [4, 4],
+                            offset: [2, 2],
                             blur: 0,
                             spread: 0,
                             color: Color32::BLACK,
@@ -88,7 +91,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     } else {
                         egui::Shadow::NONE
                     })
-                    .inner_margin(Margin::symmetric(12, 10))
+                    .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -176,9 +179,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             ui.add(
                                 TextEdit::singleline(&mut app.conn_url_input)
                                     .hint_text("postgres://user:pass@localhost:5432/dbname")
-                                    .font(font_mono(11.5))
+                                    .font(font_mono(font::SMALL))
                                     .desired_width(405.0)
-                                    .margin(Margin::symmetric(10, 6)),
+                                    .min_size(Vec2::new(405.0, control_h()))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                             );
                             if secondary_button(ui, "Isi").clicked() {
                                 if let Some((kind, host, port, db, user, pass)) =
@@ -243,11 +248,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     fx::lerp_color(p.bg, p.hover, hov_t)
                                 };
                                 let border = fx::lerp_color(p.border, accent, sel_t);
-                                ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+                                let eng_radius = CornerRadius::same(if neo { 0 } else { 5 });
+                                ui.painter().rect_filled(rect, eng_radius, bg);
                                 ui.painter().rect_stroke(
                                     rect,
-                                    CornerRadius::same(7),
-                                    Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+                                    eng_radius,
+                                    Stroke::new(
+                                        if selected { bw } else { stroke::THIN },
+                                        border,
+                                    ),
                                     egui::StrokeKind::Inside,
                                 );
                                 ui.painter().text(
@@ -290,19 +299,24 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         ui.add(
                             TextEdit::singleline(&mut app.conn_form.name)
                                 .hint_text("toko_lokal")
+                                .font(font_mono(font::MONO))
                                 .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(10, 8)),
+                                .min_size(Vec2::new(0.0, control_h() + 4.0))
+                                .align(egui::Align2::LEFT_CENTER)
+                                .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 form_label(ui, "Host");
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.host)
-                                        .font(font_mono(13.0))
+                                        .font(font_mono(font::MONO))
                                         .desired_width(370.0)
-                                        .margin(Margin::symmetric(10, 8)),
+                                        .min_size(Vec2::new(370.0, control_h() + 4.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                                 );
                             });
                             ui.add_space(10.0);
@@ -310,31 +324,37 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 form_label(ui, "Port");
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.port)
-                                        .font(font_mono(13.0))
+                                        .font(font_mono(font::MONO))
                                         .desired_width(110.0)
-                                        .margin(Margin::symmetric(10, 8)),
+                                        .min_size(Vec2::new(110.0, control_h() + 4.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                                 );
                             });
                         });
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
 
                         form_label(ui, "Database");
                         ui.add(
                             TextEdit::singleline(&mut app.conn_form.database)
-                                .font(font_mono(13.0))
+                                .font(font_mono(font::MONO))
                                 .desired_width(f32::INFINITY)
-                                .margin(Margin::symmetric(10, 8)),
+                                .min_size(Vec2::new(0.0, control_h() + 4.0))
+                                .align(egui::Align2::LEFT_CENTER)
+                                .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                         );
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 form_label(ui, "User");
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.username)
-                                        .font(font_mono(13.0))
+                                        .font(font_mono(font::MONO))
                                         .desired_width(240.0)
-                                        .margin(Margin::symmetric(10, 8)),
+                                        .min_size(Vec2::new(240.0, control_h() + 4.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                                 );
                             });
                             ui.add_space(10.0);
@@ -344,8 +364,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     TextEdit::singleline(&mut app.conn_form.password)
                                         .password(true)
                                         .hint_text("Disimpan di Keychain")
+                                        .font(font_mono(font::MONO))
                                         .desired_width(240.0)
-                                        .margin(Margin::symmetric(10, 8)),
+                                        .min_size(Vec2::new(240.0, control_h() + 4.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                                 );
                             });
                         });

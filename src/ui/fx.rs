@@ -5,7 +5,10 @@ use egui::{
 };
 
 use crate::driver::{DbKind, Environment};
-use crate::theme::{font_mono_medium, font_sans_medium, font_sans_semibold, is_neo, palette};
+use crate::theme::{
+    border_width, control_h_sm, font, font_mono_medium, font_sans_medium, font_sans_semibold,
+    is_neo, palette, stroke,
+};
 
 /// Linearly interpolates between two `Color32` values.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -67,26 +70,29 @@ pub fn engine_badge(ui: &mut Ui, kind: DbKind) {
     let (bg, fg, short) = engine_badge_colors(kind);
     let galley = ui
         .painter()
-        .layout_no_wrap(short.to_string(), font_mono_medium(10.5), if neo { p.text } else { fg });
-    let pad = vec2(6.0, 2.5);
-    let desired = galley.size() + pad * 2.0;
+        .layout_no_wrap(short.to_string(), font_mono_medium(font::SMALL), if neo { p.text } else { fg });
+    let pad_x = 6.0;
+    let desired = vec2(galley.size().x + pad_x * 2.0, control_h_sm());
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let radius = CornerRadius::same(if neo { 0 } else { 4 });
     if neo {
         ui.painter()
-            .rect_filled(rect.translate(vec2(2.5, 2.5)), radius, p.border);
+            .rect_filled(rect.translate(vec2(2.0, 2.0)), radius, p.border);
     }
     ui.painter().rect_filled(rect, radius, bg);
     if neo {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(2.2, p.border),
+            Stroke::new(stroke::NEO, p.border),
             egui::StrokeKind::Inside,
         );
     }
-    ui.painter()
-        .galley(rect.min + pad, galley, if neo { p.text } else { fg });
+    ui.painter().galley(
+        pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        if neo { p.text } else { fg },
+    );
 }
 
 /// Draws a crisp TablePlus-style environment strip along the very top of a panel.
@@ -94,7 +100,7 @@ pub fn engine_badge(ui: &mut Ui, kind: DbKind) {
 pub fn env_accent_strip(ui: &Ui, env: Environment, busy: bool) {
     let neo = is_neo();
     let rect = ui.max_rect();
-    let strip_h = if neo { 5.0 } else { 3.0 };
+    let strip_h = if neo { 3.0 } else { 2.0 };
     let strip = Rect::from_min_max(rect.left_top(), pos2(rect.right(), rect.top() + strip_h));
     let base = env_accent_color(env);
     ui.painter().rect_filled(strip, CornerRadius::ZERO, base);
@@ -102,7 +108,7 @@ pub fn env_accent_strip(ui: &Ui, env: Environment, busy: bool) {
         ui.painter().hline(
             strip.x_range(),
             strip.bottom(),
-            Stroke::new(1.5, Color32::from_rgb(0x11, 0x11, 0x11)),
+            Stroke::new(stroke::THIN, Color32::from_rgb(0x11, 0x11, 0x11)),
         );
     }
 
@@ -318,19 +324,19 @@ pub fn draw_value_pill(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) {
     let p = palette();
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        font_mono_medium(11.5),
+        font_mono_medium(font::SMALL),
         if neo { p.text } else { fg },
     );
-    let pad = vec2(7.0, 2.5);
+    let pad = vec2(6.0, 2.0);
     let desired = galley.size() + pad * 2.0;
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
-    let radius = CornerRadius::same(if neo { 4 } else { 10 });
+    let radius = CornerRadius::same(if neo { 0 } else { 10 });
     ui.painter().rect_filled(rect, radius, bg);
     if neo {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(1.4, p.border),
+            Stroke::new(border_width() * 0.5, p.border),
             egui::StrokeKind::Inside,
         );
     }

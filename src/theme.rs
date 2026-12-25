@@ -10,6 +10,79 @@ use egui::{
 
 use crate::driver::Environment;
 
+/// Shared layout sizing tokens so bars, controls, grid rows, and sidebar stay aligned.
+pub mod size {
+    pub const CONTROL_H: f32 = 24.0;
+    pub const CONTROL_H_SM: f32 = 20.0;
+    pub const ROW_H: f32 = 24.0;
+    pub const SIDEBAR_ROW_H: f32 = 22.0;
+    pub const BAR_H: f32 = 36.0;
+    pub const PAD_X: f32 = 8.0;
+}
+
+/// Shared typography scale (3 consistent sizes).
+pub mod font {
+    pub const BODY: f32 = 12.5;
+    pub const SMALL: f32 = 11.0;
+    pub const MONO: f32 = 12.0;
+}
+
+/// Shared border thicknesses (2 consistent weights).
+pub mod stroke {
+    pub const THIN: f32 = 1.0;
+    pub const NEO: f32 = 2.0;
+}
+
+/// Returns the active border stroke width for the current theme mode.
+pub fn border_width() -> f32 {
+    if is_neo() {
+        stroke::NEO
+    } else {
+        stroke::THIN
+    }
+}
+
+/// Truncates `text` with `…` so it fits inside `max_width`.
+pub fn truncate_text(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: &FontId,
+    color: Color32,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 {
+        return String::new();
+    }
+    let full_w = painter
+        .layout_no_wrap(text.to_string(), font_id.clone(), color)
+        .size()
+        .x;
+    if full_w <= max_width {
+        return text.to_string();
+    }
+    let ellipsis = "…";
+    let ellipsis_w = painter
+        .layout_no_wrap(ellipsis.to_string(), font_id.clone(), color)
+        .size()
+        .x;
+    let target_w = (max_width - ellipsis_w).max(0.0);
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut candidate = out.clone();
+        candidate.push(ch);
+        let w = painter
+            .layout_no_wrap(candidate.clone(), font_id.clone(), color)
+            .size()
+            .x;
+        if w > target_w {
+            break;
+        }
+        out = candidate;
+    }
+    out.push_str(ellipsis);
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThemeMode {
     Clean,
@@ -32,10 +105,114 @@ impl ThemeMode {
     }
 }
 
+/// Density preset for table rows, bars, and controls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DensityMode {
+    Compact,
+    Comfortable,
+}
+
+impl DensityMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "CMP",
+            Self::Comfortable => "CMF",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Comfortable,
+            Self::Comfortable => Self::Compact,
+        }
+    }
+}
+
 static NEO_ACTIVE: AtomicBool = AtomicBool::new(true);
+static COMPACT_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub fn is_neo() -> bool {
     NEO_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn is_compact() -> bool {
+    COMPACT_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn density_mode() -> DensityMode {
+    if is_compact() {
+        DensityMode::Compact
+    } else {
+        DensityMode::Comfortable
+    }
+}
+
+pub fn set_density_mode(ctx: &Context, mode: DensityMode) {
+    COMPACT_ACTIVE.store(mode == DensityMode::Compact, Ordering::Relaxed);
+    apply_visuals(ctx, theme_mode());
+    ctx.request_repaint();
+}
+
+pub fn control_h() -> f32 {
+    if is_compact() {
+        size::CONTROL_H
+    } else {
+        28.0
+    }
+}
+
+pub fn control_h_sm() -> f32 {
+    if is_compact() {
+        size::CONTROL_H_SM
+    } else {
+        24.0
+    }
+}
+
+pub fn row_h() -> f32 {
+    if is_compact() {
+        size::ROW_H
+    } else {
+        28.0
+    }
+}
+
+pub fn sidebar_row_h() -> f32 {
+    if is_compact() {
+        size::SIDEBAR_ROW_H
+    } else {
+        26.0
+    }
+}
+
+pub fn bar_h() -> f32 {
+    if is_compact() {
+        size::BAR_H
+    } else {
+        40.0
+    }
+}
+
+pub fn density_toggle_button(ui: &mut Ui) -> Response {
+    let mode = density_mode();
+    let resp = secondary_button_sized(ui, mode.label(), 44.0, control_h());
+    if resp.clicked() {
+        set_density_mode(ui.ctx(), mode.toggle());
+    }
+    resp.on_hover_text(match mode {
+        DensityMode::Compact => "Kerapatan: Compact (24px) — klik untuk Comfortable (28px)",
+        DensityMode::Comfortable => "Kerapatan: Comfortable (28px) — klik untuk Compact (24px)",
+    })
+}
+
+/// Draws a crisp vector down-chevron inside a button rect (avoids missing-glyph tofu boxes).
+pub fn draw_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let pts = vec![
+        egui::pos2(center.x - 3.5, center.y - 1.5),
+        egui::pos2(center.x, center.y + 2.0),
+        egui::pos2(center.x + 3.5, center.y - 1.5),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
 }
 
 pub fn theme_mode() -> ThemeMode {
@@ -235,7 +412,7 @@ pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
     } else {
         CornerRadius::same(6)
     };
-    let stroke_w = if neo { 2.5 } else { 1.0 };
+    let stroke_w = if neo { stroke::NEO } else { stroke::THIN };
 
     let mut visuals = Visuals::light();
     visuals.panel_fill = p.bg;
@@ -283,24 +460,25 @@ pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
     ctx.set_visuals(visuals);
 
     ctx.all_styles_mut(|style| {
-        style.spacing.item_spacing = Vec2::new(8.0, 6.0);
-        style.spacing.button_padding = Vec2::new(12.0, 6.0);
+        style.spacing.item_spacing = Vec2::new(6.0, 4.0);
+        style.spacing.button_padding = Vec2::new(size::PAD_X, 3.0);
+        style.spacing.interact_size.y = control_h();
         style.spacing.window_margin = Margin::same(0);
         style.text_styles.insert(
             TextStyle::Body,
-            FontId::new(13.0, FontFamily::Proportional),
+            FontId::new(font::BODY, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.0, FontFamily::Name("sans-medium".into())),
+            FontId::new(font::BODY, FontFamily::Name("sans-medium".into())),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(12.5, FontFamily::Monospace),
+            FontId::new(font::MONO, FontFamily::Monospace),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(11.5, FontFamily::Proportional),
+            FontId::new(font::SMALL, FontFamily::Proportional),
         );
     });
 }
@@ -325,30 +503,34 @@ pub fn env_badge(ui: &mut Ui, env: Environment) {
     let galley = ui.painter().layout_no_wrap(
         env.label().to_string(),
         if neo {
-            font_sans_semibold(10.5)
+            font_sans_semibold(font::SMALL)
         } else {
-            font_sans_medium(11.0)
+            font_sans_medium(font::SMALL)
         },
         fg,
     );
-    let pad = Vec2::new(7.0, 3.0);
-    let desired = galley.size() + pad * 2.0;
+    let pad_x = 7.0;
+    let desired = Vec2::new(galley.size().x + pad_x * 2.0, control_h_sm());
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let radius = CornerRadius::same(if neo { 0 } else { 4 });
     if neo {
         ui.painter()
-            .rect_filled(rect.translate(Vec2::new(2.5, 2.5)), radius, p.border);
+            .rect_filled(rect.translate(Vec2::new(2.0, 2.0)), radius, p.border);
     }
     ui.painter().rect_filled(rect, radius, bg);
     if neo {
         ui.painter().rect_stroke(
             rect,
             radius,
-            Stroke::new(2.2, p.border),
+            Stroke::new(stroke::NEO, p.border),
             egui::StrokeKind::Inside,
         );
     }
-    ui.painter().galley(rect.min + pad, galley, fg);
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad_x, rect.center().y - galley.size().y * 0.5),
+        galley,
+        fg,
+    );
 }
 
 pub fn theme_toggle_button(ui: &mut Ui) -> Response {
@@ -375,14 +557,17 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         if neo {
-            font_sans_semibold(12.5)
+            font_sans_semibold(font::BODY)
         } else {
-            font_sans_medium(12.5)
+            font_sans_medium(font::BODY)
         },
         p.on_accent,
     );
-    let spinner_w = if busy { 18.0 } else { 0.0 };
-    let desired = Vec2::new(galley.size().x + 24.0 + spinner_w, 30.0);
+    let spinner_w = if busy { 16.0 } else { 0.0 };
+    let desired = Vec2::new(
+        galley.size().x + size::PAD_X * 2.0 + spinner_w,
+        control_h(),
+    );
     let sense = if busy {
         egui::Sense::hover()
     } else {
@@ -412,27 +597,19 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
     } else {
         crate::ui::fx::lerp_color(p.accent, p.accent_hover, hover_t)
     };
-    let radius = CornerRadius::same(if neo { 0 } else { 6 });
+    let radius = CornerRadius::same(if neo { 0 } else { 5 });
 
     let draw_rect = if neo {
-        // Hard brutalist offset shadow [4,4] -> lift to [6,6] on hover -> slam to [0,0] on press!
-        let offset = press_t * 4.0 - hover_t * 1.5 * (1.0 - press_t);
-        let shadow_off = (4.0 - press_t * 4.0 + hover_t * 1.5 * (1.0 - press_t)).max(0.0);
+        // Hard brutalist shadow drawn outside the layout rect so baseline stays aligned.
+        let shadow_off = 2.0;
+        let shift = press_t * shadow_off;
         ui.painter().rect_filled(
             rect.translate(Vec2::splat(shadow_off)),
             radius,
             p.border,
         );
-        rect.translate(Vec2::splat(offset))
+        rect.translate(Vec2::splat(shift))
     } else {
-        if !busy {
-            let shadow_rect = rect.translate(Vec2::new(0.0, 1.5 - press_t * 1.0));
-            ui.painter().rect_filled(
-                shadow_rect,
-                radius,
-                Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (28.0 + 22.0 * hover_t) as u8),
-            );
-        }
         rect.translate(Vec2::new(0.0, press_t * 1.0))
     };
 
@@ -441,38 +618,47 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
         ui.painter().rect_stroke(
             draw_rect,
             radius,
-            Stroke::new(2.6, p.border),
+            Stroke::new(stroke::NEO, p.border),
             egui::StrokeKind::Inside,
         );
     }
 
     let text_x = if busy {
-        draw_rect.left() + 12.0 + spinner_w
+        draw_rect.left() + size::PAD_X + spinner_w
     } else {
         draw_rect.center().x - galley.size().x * 0.5
     };
     let text_pos = egui::pos2(text_x, draw_rect.center().y - galley.size().y * 0.5);
     if busy {
-        let sp_center = egui::pos2(draw_rect.left() + 16.0, draw_rect.center().y);
-        crate::ui::fx::spinner_arc(ui, sp_center, 5.5, 1.7, p.on_accent);
+        let sp_center = egui::pos2(draw_rect.left() + size::PAD_X + 5.0, draw_rect.center().y);
+        crate::ui::fx::spinner_arc(ui, sp_center, 5.0, 1.6, p.on_accent);
     }
     ui.painter().galley(text_pos, galley, p.on_accent);
     resp
 }
 
 pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
+    secondary_button_sized(ui, label, 0.0, control_h())
+}
+
+pub fn secondary_button_sized(ui: &mut Ui, label: &str, min_w: f32, height: f32) -> Response {
     let p = palette();
     let neo = is_neo();
+    let font_sz = if height <= control_h_sm() {
+        font::SMALL
+    } else {
+        font::BODY
+    };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         if neo {
-            font_sans_semibold(12.0)
+            font_sans_semibold(font_sz)
         } else {
-            font_sans_medium(12.5)
+            font_sans_medium(font_sz)
         },
         p.text,
     );
-    let desired = Vec2::new(galley.size().x + 22.0, 30.0);
+    let desired = Vec2::new((galley.size().x + size::PAD_X * 2.0).max(min_w), height);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -483,7 +669,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
         resp.is_pointer_button_down_on(),
         0.07,
     );
-    let radius = CornerRadius::same(if neo { 0 } else { 6 });
+    let radius = CornerRadius::same(if neo { 0 } else { 5 });
     let bg = crate::ui::fx::lerp_color(if neo { Color32::WHITE } else { p.bg }, p.hover, hover_t);
     let border = if neo {
         p.border
@@ -495,14 +681,14 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
         )
     };
     let draw_rect = if neo {
-        let offset = press_t * 3.5 - hover_t * 1.0 * (1.0 - press_t);
-        let shadow_off = (3.5 - press_t * 3.5 + hover_t * 1.0 * (1.0 - press_t)).max(0.0);
+        let shadow_off = 2.0;
+        let shift = press_t * shadow_off;
         ui.painter().rect_filled(
             rect.translate(Vec2::splat(shadow_off)),
             radius,
             p.border,
         );
-        rect.translate(Vec2::splat(offset))
+        rect.translate(Vec2::splat(shift))
     } else {
         rect.translate(Vec2::new(0.0, press_t * 1.0))
     };
@@ -511,7 +697,7 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
     ui.painter().rect_stroke(
         draw_rect,
         radius,
-        Stroke::new(if neo { 2.4 } else { 1.0 }, border),
+        Stroke::new(border_width(), border),
         egui::StrokeKind::Inside,
     );
     let text_pos = egui::pos2(
@@ -525,21 +711,17 @@ pub fn secondary_button(ui: &mut Ui, label: &str) -> Response {
 pub fn link_button(ui: &mut Ui, label: &str) -> Response {
     let p = palette();
     let neo = is_neo();
-    let fg_base = if neo {
-        p.text
-    } else {
-        p.accent
-    };
+    let fg_base = if neo { p.text } else { p.accent };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
         if neo {
-            font_sans_semibold(12.5)
+            font_sans_semibold(font::BODY)
         } else {
-            font_sans_medium(13.0)
+            font_sans_medium(font::BODY)
         },
         fg_base,
     );
-    let desired = galley.size() + Vec2::new(10.0, 5.0);
+    let desired = Vec2::new(galley.size().x + size::PAD_X + 2.0, control_h());
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
 
@@ -551,13 +733,13 @@ pub fn link_button(ui: &mut Ui, label: &str) -> Response {
             Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (18.0 * hover_t) as u8)
         };
         ui.painter()
-            .rect_filled(rect, CornerRadius::same(if neo { 3 } else { 5 }), pill_bg);
+            .rect_filled(rect, CornerRadius::same(if neo { 0 } else { 5 }), pill_bg);
         if neo && hover_t > 0.25 {
             ui.painter().rect_stroke(
                 rect,
-                CornerRadius::same(3),
+                CornerRadius::same(0),
                 Stroke::new(
-                    1.5,
+                    stroke::THIN,
                     Color32::from_rgba_unmultiplied(17, 17, 17, (255.0 * hover_t) as u8),
                 ),
                 egui::StrokeKind::Inside,

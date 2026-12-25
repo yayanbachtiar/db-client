@@ -1,0 +1,141 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.1)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Build & Package macOS (arm64)
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Resolve version
+        id: meta
+        run: |
+          if [[ -n "${{ github.event.inputs.tag }}" ]]; then
+            TAG="${{ github.event.inputs.tag }}"
+          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            VER="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+            TAG="v${VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "Building release for ${TAG}"
+
+      - name: Build and package .app bundle
+        run: |
+          chmod +x scripts/package-macos.sh scripts/build-dmg.sh
+          ./scripts/package-macos.sh
+
+      - name: Sign & Notarize (optional, when Apple Developer secrets are set)
+        env:
+          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_CERTIFICATE_P12_BASE64" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+            echo "Apple Developer secrets not configured; keeping ad-hoc signature."
+            exit 0
+          fi
+
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS="$(uuidgen)"
+          CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+          echo "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          codesign --force --deep --options runtime --timestamp \
+            --sign "$APPLE_SIGNING_IDENTITY" \
+            "target/release/DB Client.app"
+          codesign --verify --deep --strict --verbose=2 "target/release/DB Client.app"
+
+      - name: Build DMG installer & ZIP archive
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARCH="$(uname -m)"
+          ./scripts/build-dmg.sh "$VERSION"
+
+          ZIP_OUT="target/release/DB-Client-v${VERSION}-macos-${ARCH}.zip"
+          ditto -c -k --sequesterRsrc --keepParent "target/release/DB Client.app" "$ZIP_OUT"
+          shasum -a 256 "$ZIP_OUT" > "${ZIP_OUT}.sha256"
+
+          ls -lh target/release/DB-Client-v${VERSION}-macos-${ARCH}.*
+
+      - name: Notarize & staple DMG (optional)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          if [[ -z "$APPLE_SIGNING_IDENTITY" || -z "$APPLE_ID" || -z "$APPLE_TEAM_ID" || -z "$APPLE_APP_SPECIFIC_PASSWORD" ]]; then
+            echo "Notarization secrets not configured; skipping notarization."
+            exit 0
+          fi
+
+          VERSION="${{ steps.meta.outputs.version }}"
+          ARCH="$(uname -m)"
+          DMG_OUT="target/release/DB-Client-v${VERSION}-macos-${ARCH}.dmg"
+
+          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG_OUT"
+          xcrun notarytool submit "$DMG_OUT" \
+            --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" \
+            --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+            --wait
+          xcrun stapler staple "$DMG_OUT"
+          shasum -a 256 "$DMG_OUT" > "${DMG_OUT}.sha256"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: DB-Client-${{ steps.meta.outputs.tag }}-macos-arm64
+          path: |
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.dmg
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.dmg.sha256
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.zip
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.zip.sha256
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: DB Client ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.dmg
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.dmg.sha256
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.zip
+            target/release/DB-Client-v${{ steps.meta.outputs.version }}-macos-*.zip.sha256

@@ -6,7 +6,10 @@ use egui::{
 };
 
 use crate::app::{DbClientApp, Screen};
-use crate::theme::{font_mono, font_sans_medium, font_sans_semibold, is_neo, palette, set_theme_mode, theme_mode};
+use crate::theme::{
+    border_width, font, font_mono, font_sans_medium, font_sans_semibold, is_neo, palette,
+    set_theme_mode, shortcut_label, stroke, theme_mode,
+};
 use crate::ui::fx;
 
 enum PaletteAction {
@@ -221,7 +224,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
             egui::Frame::NONE
                 .fill(card_bg)
                 .stroke(Stroke::new(
-                    if neo { 3.2 } else { 1.0 },
+                    border_width(),
                     if neo { p.border } else { Color32::from_rgb(0xd5, 0xdb, 0xe5) },
                 ))
                 .corner_radius(modal_radius)
@@ -236,8 +239,8 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new("⌘K")
-                                        .font(font_mono(12.0))
+                                    RichText::new(shortcut_label("K"))
+                                        .font(font_mono(font::SMALL))
                                         .color(if neo { p.text } else { p.accent }),
                                 );
                                 let te = ui.add(
@@ -259,7 +262,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                     ui.painter().hline(
                         sep.x_range(),
                         sep.top(),
-                        Stroke::new(if neo { 2.0 } else { 1.0 }, p.border),
+                        Stroke::new(border_width(), p.border),
                     );
 
                     // Results list
@@ -308,8 +311,8 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                                         if neo && active_t > 0.3 {
                                             ui.painter().rect_stroke(
                                                 rect,
-                                                CornerRadius::same(4),
-                                                Stroke::new(1.5, p.border),
+                                                CornerRadius::same(0),
+                                                Stroke::new(stroke::NEO, p.border),
                                                 egui::StrokeKind::Inside,
                                             );
                                         }
@@ -360,7 +363,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                     ui.painter().hline(
                         sep2.x_range(),
                         sep2.top(),
-                        Stroke::new(if neo { 1.8 } else { 1.0 }, p.border_subtle),
+                        Stroke::new(stroke::THIN, p.border_subtle),
                     );
                     egui::Frame::NONE
                         .fill(p.panel)

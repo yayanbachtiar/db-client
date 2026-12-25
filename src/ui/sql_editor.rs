@@ -6,8 +6,10 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::{DbClientApp, Screen};
 use crate::theme::{
-    font_mono, font_mono_medium, font_sans_medium, font_sans_semibold, is_neo, link_button,
-    palette, primary_button_busy, secondary_button, shortcut_label, theme_toggle_button,
+    bar_h, border_width, control_h, density_toggle_button, font, font_mono, font_mono_medium,
+    font_sans_medium, font_sans_semibold, is_neo, link_button, palette, primary_button_busy,
+    row_h, secondary_button, secondary_button_sized, shortcut_label, size, stroke,
+    theme_toggle_button,
 };
 use crate::ui::fx;
 
@@ -137,8 +139,8 @@ fn highlight_sql(text: &str) -> LayoutJob {
 
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let p = palette();
-    let neo = is_neo();
-    let bw = if neo { 3.0 } else { 1.0 };
+    let _neo = is_neo();
+    let bw = border_width();
     let ctx = ui.ctx().clone();
     let run_shortcut = ctx.input_mut(|i| {
         i.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -160,17 +162,17 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
     // Header bar
     egui::Panel::top("sql_header")
-        .exact_size(46.0)
+        .exact_size(bar_h())
         .frame(
             egui::Frame::NONE
                 .fill(p.panel)
                 .stroke(Stroke::new(bw, p.border))
-                .inner_margin(Margin::symmetric(16, 0)),
+                .inner_margin(Margin::symmetric(12, 0)),
         )
         .show(ui, |ui| {
             fx::env_accent_strip(ui, env, is_running);
             ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
+                ui.spacing_mut().item_spacing.x = 8.0;
                 if link_button(ui, "‹ Data grid").clicked() {
                     app.set_screen(Screen::DataGrid);
                 }
@@ -184,22 +186,22 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     fx::engine_badge(ui, conn.kind);
                     ui.label(
                         RichText::new(&conn.name)
-                            .font(font_sans_semibold(13.5))
+                            .font(font_sans_semibold(font::BODY))
                             .color(p.text),
                     );
                 }
                 ui.label(
                     RichText::new(&active_title)
-                        .font(font_sans_medium(12.5))
+                        .font(font_sans_medium(font::SMALL))
                         .color(p.secondary),
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = 6.0;
                     let label = if is_running {
                         "Menjalankan...".to_string()
                     } else {
-                        format!("Jalankan  {}", shortcut_label("Enter"))
+                        format!("Jalankan {}", shortcut_label("Enter"))
                     };
                     if primary_button_busy(ui, &label, is_running).clicked() && !is_running {
                         app.run_sql_editor(&ctx);
@@ -215,14 +217,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     if secondary_button(ui, "Kosongkan").clicked() {
                         app.active_sql_tab_mut().sql.clear();
                     }
+                    density_toggle_button(ui);
                     theme_toggle_button(ui);
                     if link_button(ui, "Putus").clicked() {
                         app.request_disconnect();
                     }
-                    if link_button(ui, &format!("Koneksi  {}", shortcut_label("N"))).clicked() {
+                    if link_button(ui, &format!("Koneksi {}", shortcut_label("N"))).clicked() {
                         app.set_screen(Screen::Connections);
                     }
-                    if secondary_button(ui, &shortcut_label("K")).clicked() {
+                    if secondary_button_sized(ui, &shortcut_label("K"), 64.0, control_h())
+                        .on_hover_text("Buka Command Palette")
+                        .clicked()
+                    {
                         app.toggle_palette();
                     }
                 });
@@ -237,13 +243,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             egui::Frame::NONE
                 .fill(p.bg)
                 .stroke(Stroke::new(bw, p.border))
-                .inner_margin(Margin::symmetric(14, 14)),
+                .inner_margin(Margin::symmetric(12, 10)),
         )
         .show(ui, |ui| {
             // Bookmark / Saved Queries section
             ui.label(
                 RichText::new("Tersimpan")
-                    .font(font_sans_semibold(13.0))
+                    .font(font_sans_semibold(font::BODY))
                     .color(p.text),
             );
             ui.add_space(6.0);
@@ -251,9 +257,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 ui.add(
                     TextEdit::singleline(&mut app.save_query_name)
                         .hint_text("Nama bookmark...")
-                        .font(font_mono(11.0))
+                        .font(font_mono(font::SMALL))
                         .desired_width(160.0)
-                        .margin(Margin::symmetric(8, 5)),
+                        .min_size(Vec2::new(160.0, control_h()))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                 );
                 if secondary_button(ui, "Simpan").clicked() {
                     app.save_current_query();
@@ -422,8 +430,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         {
                             let is_active = id == active_id;
                             let tab_w = if can_close { 116.0 } else { 96.0 };
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(tab_w, 34.0), Sense::click());
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(tab_w, bar_h()),
+                                Sense::click(),
+                            );
                             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let hover_t = fx::anim_bool(
                                 ui.ctx(),
@@ -555,8 +565,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             }
                         }
 
-                        let (plus_rect, plus_resp) =
-                            ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+                        let (plus_rect, plus_resp) = ui.allocate_exact_size(
+                            Vec2::new(bar_h(), bar_h()),
+                            Sense::click(),
+                        );
                         ui.painter().text(
                             plus_rect.center(),
                             egui::Align2::CENTER_CENTER,
@@ -810,11 +822,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 });
 
             if running {
-                let bar_space = ui.available_rect_before_wrap();
-                let bar_rect = egui::Rect::from_min_size(
-                    bar_space.left_top(),
-                    Vec2::new(bar_space.width(), 2.0),
-                );
+                let (bar_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
                 fx::indeterminate_bar(ui, bar_rect, fx::env_accent_color(env));
             }
 
@@ -857,35 +866,41 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             TableBuilder::new(ui)
                 .striped(false)
                 .resizable(true)
-                .columns(Column::initial(col_w).at_least(100.0), cols.len())
-                .header(34.0, |mut header| {
+                .columns(Column::initial(col_w).at_least(100.0).clip(true), cols.len())
+                .header(row_h(), |mut header| {
                     for col in &cols {
                         header.col(|ui| {
+                            let r = ui.max_rect();
+                            ui.painter().rect_filled(r, CornerRadius::ZERO, p.panel);
                             let align = if col.is_numeric {
                                 Layout::right_to_left(Align::Center)
                             } else {
                                 Layout::left_to_right(Align::Center)
                             };
                             ui.with_layout(align, |ui| {
-                                ui.add_space(16.0);
+                                ui.add_space(size::PAD_X);
                                 ui.label(
                                     RichText::new(&col.name)
-                                        .font(font_mono_medium(12.0))
+                                        .font(font_mono_medium(font::MONO))
                                         .color(p.text),
                                 );
                             });
-                            let r = ui.max_rect();
                             ui.painter().hline(
-                                (r.left() - 4.0)..=(r.right() + 16.0),
+                                r.x_range(),
                                 r.bottom(),
-                                Stroke::new(1.0, p.border),
+                                Stroke::new(stroke::THIN, p.border),
+                            );
+                            ui.painter().vline(
+                                r.right(),
+                                r.y_range(),
+                                Stroke::new(stroke::THIN, p.border_subtle),
                             );
                         });
                     }
                 })
                 .body(|body| {
                     let mut copied_toast: Option<String> = None;
-                    body.rows(36.0, rows.len(), |mut row| {
+                    body.rows(row_h(), rows.len(), |mut row| {
                         let row_idx = row.index();
                         let vals = &rows[row_idx];
                         for (idx, col) in cols.iter().enumerate() {
@@ -910,6 +925,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                             (180.0 * hover_t) as u8,
                                         ),
                                     );
+                                } else if row_idx % 2 == 1 {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        CornerRadius::ZERO,
+                                        Color32::from_rgba_unmultiplied(0x14, 0x19, 0x23, 8),
+                                    );
                                 }
                                 let align = if col.is_numeric {
                                     Layout::right_to_left(Align::Center)
@@ -917,12 +938,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     Layout::left_to_right(Align::Center)
                                 };
                                 ui.with_layout(align, |ui| {
-                                    ui.add_space(16.0);
+                                    ui.add_space(size::PAD_X);
                                     let resp = if val == "NULL" {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new("NULL")
-                                                    .font(font_mono(11.5))
+                                                    .font(font_mono(font::SMALL))
                                                     .italics()
                                                     .color(p.muted),
                                             )
@@ -942,7 +963,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                         ui.add(
                                             egui::Label::new(
                                                 RichText::new(val)
-                                                    .font(font_mono(12.5))
+                                                    .font(font_mono(font::MONO))
                                                     .color(Color32::from_rgb(0x1e, 0x26, 0x33)),
                                             )
                                             .sense(Sense::click()),
@@ -962,9 +983,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     }
                                 });
                                 ui.painter().hline(
-                                    (r.left() - 4.0)..=(r.right() + 16.0),
+                                    r.x_range(),
                                     r.bottom(),
-                                    Stroke::new(1.0, p.border_subtle),
+                                    Stroke::new(stroke::THIN, p.border_subtle),
+                                );
+                                ui.painter().vline(
+                                    r.right(),
+                                    r.y_range(),
+                                    Stroke::new(stroke::THIN, p.border_subtle),
                                 );
                             });
                         }
