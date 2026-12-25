@@ -76,11 +76,21 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     );
                     env_badge(ui, conn.environment);
                     if is_read_only {
-                        ui.label(
-                            RichText::new("read-only")
-                                .font(font_sans_medium(font::SMALL))
-                                .color(p.badge_prod_fg),
-                        );
+                        let lbl = if app.prod_write_unlocked {
+                            "WRITE UNLOCKED"
+                        } else {
+                            "read-only"
+                        };
+                        if secondary_button_sized(ui, lbl, 0.0, control_h() - 2.0)
+                            .on_hover_text(if app.prod_write_unlocked {
+                                "Klik untuk mengunci kembali ke read-only"
+                            } else {
+                                "Klik untuk membuka akses write sementara (verifikasi Keychain)"
+                            })
+                            .clicked()
+                        {
+                            app.request_toggle_production_write();
+                        }
                     }
                 } else {
                     fx::pulsing_dot(ui, p.muted, false);
@@ -415,13 +425,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 let range_label = if !is_live {
                     "Tidak terhubung".to_string()
                 } else if shown_count == 0 {
-                    "0 baris".to_string()
+                    format!(
+                        "0 baris · {} ms · {}",
+                        app.page_exec_ms,
+                        crate::telemetry::format_bytes(app.page_payload_bytes)
+                    )
                 } else {
                     format!(
-                        "{}–{} baris · {} ms",
+                        "{}–{} baris · {} ms · {}",
                         start_idx + 1,
                         start_idx + shown_count,
-                        app.page_exec_ms
+                        app.page_exec_ms,
+                        crate::telemetry::format_bytes(app.page_payload_bytes)
                     )
                 };
                 ui.label(
@@ -429,6 +444,20 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         .font(font_mono(font::SMALL))
                         .color(p.secondary),
                 );
+                if is_live {
+                    ui.add_space(6.0);
+                    let q_lbl = if app.show_query_log {
+                        "Hide Query"
+                    } else {
+                        "Show Query"
+                    };
+                    if secondary_button_sized(ui, q_lbl, 0.0, control_h() - 2.0)
+                        .on_hover_text("Tampilkan/sembunyikan SQL query & statistik")
+                        .clicked()
+                    {
+                        app.show_query_log = !app.show_query_log;
+                    }
+                }
 
                 // Right: clean ascending page-size selector + boxed prev/next pagination
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -508,6 +537,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 });
             });
         });
+
+    // Collapsible TablePlus-style Query Log drawer
+    if app.show_query_log {
+        crate::ui::sql_editor::show_query_log_drawer(app, ui);
+    }
 
     // Pending changes bar + expandable Diff preview drawer
     let active_edits: Vec<PendingEdit> = app.current_table_edits();

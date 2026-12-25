@@ -54,6 +54,13 @@ impl ActiveDriver {
         }
     }
 
+    pub async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, AppError> {
+        match self {
+            Self::Postgres(d) => d.list_columns(schema, table).await,
+            Self::Mysql(d) => d.list_columns(schema, table).await,
+        }
+    }
+
     pub async fn fetch_table_page(&self, req: &TablePageRequest) -> Result<QueryResult, AppError> {
         match self {
             Self::Postgres(d) => d.fetch_table_page(req).await,
@@ -72,6 +79,13 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.apply_changes(changes).await,
             Self::Mysql(d) => d.apply_changes(changes).await,
+        }
+    }
+
+    pub fn set_write_unlocked(&self, unlocked: bool) {
+        match self {
+            Self::Postgres(d) => d.set_write_unlocked(unlocked),
+            Self::Mysql(d) => d.set_write_unlocked(unlocked),
         }
     }
 }
@@ -112,6 +126,7 @@ pub struct SqlTab {
     pub columns: Vec<ColumnInfo>,
     pub rows: Vec<Vec<String>>,
     pub exec_ms: u64,
+    pub payload_bytes: usize,
     pub running: bool,
     pub error: Option<String>,
     pub is_live: bool,
@@ -124,10 +139,19 @@ pub enum AsyncEvent {
         result: Result<ActiveDriver, AppError>,
     },
     TablesLoaded(Result<Vec<TableInfo>, AppError>),
-    PageLoaded(Result<QueryResult, AppError>),
+    ColumnsLoaded {
+        table: String,
+        result: Result<Vec<ColumnInfo>, AppError>,
+    },
+    PageLoaded {
+        sql: String,
+        table: String,
+        result: Result<QueryResult, AppError>,
+    },
     ChangesCommitted(Result<ApplyChangesResult, AppError>),
     SqlExecuted {
         tab_id: u64,
+        sql: String,
         result: Result<QueryResult, AppError>,
     },
 }
@@ -213,6 +237,7 @@ impl Default for ConnectionSession {
                 columns: Vec::new(),
                 rows: Vec::new(),
                 exec_ms: 0,
+                payload_bytes: 0,
                 running: false,
                 error: None,
                 is_live: false,
@@ -246,6 +271,16 @@ pub struct DbClientApp {
     pub page_loading: bool,
     pub page_error: Option<String>,
     pub page_exec_ms: u64,
+    pub page_payload_bytes: usize,
+    pub query_log: Vec<crate::telemetry::QueryLogEntry>,
+    pub show_query_log: bool,
+    pub table_columns_cache: HashMap<String, Vec<ColumnInfo>>,
+    pub columns_loading: HashSet<String>,
+    pub columns_failed: HashSet<String>,
+    pub prod_write_unlocked: bool,
+    pub show_unlock_modal: bool,
+    pub unlock_password_input: String,
+    pub unlock_error: Option<String>,
     pub live_columns: Vec<ColumnInfo>,
     pub live_rows: Vec<Vec<String>>,
     pub pending_page_reload: bool,
@@ -343,6 +378,16 @@ impl DbClientApp {
             page_loading: false,
             page_error: None,
             page_exec_ms: 0,
+            page_payload_bytes: 0,
+            query_log: Vec::new(),
+            show_query_log: false,
+            table_columns_cache: HashMap::new(),
+            columns_loading: HashSet::new(),
+            columns_failed: HashSet::new(),
+            prod_write_unlocked: false,
+            show_unlock_modal: false,
+            unlock_password_input: String::new(),
+            unlock_error: None,
             live_columns: Vec::new(),
             live_rows: Vec::new(),
             pending_page_reload: false,
@@ -385,6 +430,7 @@ impl DbClientApp {
                 columns: Vec::new(),
                 rows: Vec::new(),
                 exec_ms: 0,
+                payload_bytes: 0,
                 running: false,
                 error: None,
                 is_live: false,
@@ -495,6 +541,14 @@ impl DbClientApp {
         self.page_has_more = false;
         self.page_loading = false;
         self.page_error = None;
+        self.page_payload_bytes = 0;
+        self.table_columns_cache.clear();
+        self.columns_loading.clear();
+        self.columns_failed.clear();
+        self.prod_write_unlocked = false;
+        self.show_unlock_modal = false;
+        self.unlock_password_input.clear();
+        self.unlock_error = None;
         self.pending_edits.clear();
         self.pending_deletes.clear();
         self.pending_inserts.clear();
@@ -692,6 +746,54 @@ impl DbClientApp {
         });
     }
 
+    /// Lazily fetches column metadata for tables referenced in SQL queries so autocomplete
+    /// works even for tables that have not been opened in the data grid yet.
+    pub fn ensure_columns_loaded(
+        &mut self,
+        table_refs: &[crate::autocomplete::TableRef],
+        ctx: &Context,
+    ) {
+        let Some(driver) = self.active_driver.clone() else {
+            return;
+        };
+        for r in table_refs {
+            let ref_name_low = r.name.to_ascii_lowercase();
+            let ref_schema_low = r.schema.as_deref().map(|s| s.to_ascii_lowercase());
+            let matched = self.tables.iter().find(|t| {
+                t.name.to_ascii_lowercase() == ref_name_low
+                    && match ref_schema_low.as_deref() {
+                        Some(s) => t.schema.to_ascii_lowercase() == s,
+                        None => true,
+                    }
+            });
+            let Some(tbl) = matched.cloned() else {
+                continue;
+            };
+            let key_low = tbl.name.to_ascii_lowercase();
+            let already_cached = self
+                .table_columns_cache
+                .keys()
+                .any(|k| k.to_ascii_lowercase() == key_low);
+            if already_cached
+                || self.columns_loading.contains(&key_low)
+                || self.columns_failed.contains(&key_low)
+            {
+                continue;
+            }
+            self.columns_loading.insert(key_low);
+            let tx = self.event_tx.clone();
+            let driver = driver.clone();
+            let ctx = ctx.clone();
+            let schema = tbl.schema;
+            let table = tbl.name;
+            self.runtime.spawn(async move {
+                let res = driver.list_columns(&schema, &table).await;
+                let _ = tx.send(AsyncEvent::ColumnsLoaded { table, result: res });
+                ctx.request_repaint();
+            });
+        }
+    }
+
     pub fn start_load_page(&mut self, ctx: Context) {
         let Some(driver) = self.active_driver.clone() else {
             return;
@@ -725,10 +827,22 @@ impl DbClientApp {
         self.page_loading = true;
         self.page_error = None;
         self.pending_page_reload = false;
+        let db_kind = self
+            .active_connection()
+            .map(|c| c.kind)
+            .unwrap_or(DbKind::Postgres);
+        let sql_preview = crate::query_builder::build_table_page_sql_for(db_kind, &req)
+            .map(|b| b.sql)
+            .unwrap_or_else(|_| format!("SELECT * FROM {}.{}", req.schema, req.table));
+        let table_name = req.table.clone();
         let tx = self.event_tx.clone();
         self.runtime.spawn(async move {
             let res = driver.fetch_table_page(&req).await;
-            let _ = tx.send(AsyncEvent::PageLoaded(res));
+            let _ = tx.send(AsyncEvent::PageLoaded {
+                sql: sql_preview,
+                table: table_name,
+                result: res,
+            });
             ctx.request_repaint();
         });
     }
@@ -805,10 +919,29 @@ impl DbClientApp {
                     self.tables_loading = false;
                     self.tables_error = Some(err.to_string());
                 }
-                AsyncEvent::PageLoaded(Ok(result)) => {
+                AsyncEvent::ColumnsLoaded { table, result } => {
+                    let key_low = table.to_ascii_lowercase();
+                    self.columns_loading.remove(&key_low);
+                    match result {
+                        Ok(cols) => {
+                            self.columns_failed.remove(&key_low);
+                            self.table_columns_cache.insert(table, cols);
+                        }
+                        Err(_) => {
+                            self.columns_failed.insert(key_low);
+                        }
+                    }
+                }
+                AsyncEvent::PageLoaded {
+                    sql,
+                    table,
+                    result: Ok(result),
+                } => {
                     self.page_loading = false;
                     self.page_error = None;
                     self.page_exec_ms = result.execution_ms;
+                    self.table_columns_cache
+                        .insert(table, result.columns.clone());
                     self.live_columns = result.columns;
                     let mut rows: Vec<Vec<String>> = result
                         .rows
@@ -821,12 +954,35 @@ impl DbClientApp {
                     } else {
                         self.page_has_more = false;
                     }
+                    let bytes = crate::telemetry::estimate_rows_bytes(&rows);
+                    self.page_payload_bytes = bytes;
+                    let row_count = rows.len();
+                    crate::telemetry::push_query_log(
+                        &mut self.query_log,
+                        crate::telemetry::QueryLogEntry::now(
+                            sql,
+                            result.execution_ms,
+                            row_count,
+                            bytes,
+                            false,
+                        ),
+                        crate::telemetry::DEFAULT_QUERY_LOG_CAPACITY,
+                    );
                     self.live_rows = rows;
                     self.page_loaded_at = Some(Instant::now());
                 }
-                AsyncEvent::PageLoaded(Err(err)) => {
+                AsyncEvent::PageLoaded {
+                    sql,
+                    result: Err(err),
+                    ..
+                } => {
                     self.page_loading = false;
                     let msg = err.to_string();
+                    crate::telemetry::push_query_log(
+                        &mut self.query_log,
+                        crate::telemetry::QueryLogEntry::now(sql, 0, 0, 0, true),
+                        crate::telemetry::DEFAULT_QUERY_LOG_CAPACITY,
+                    );
                     self.show_toast(msg.clone(), true);
                     self.page_error = Some(msg);
                 }
@@ -850,7 +1006,11 @@ impl DbClientApp {
                     self.show_toast(msg.clone(), true);
                     self.page_error = Some(msg);
                 }
-                AsyncEvent::SqlExecuted { tab_id, result } => {
+                AsyncEvent::SqlExecuted {
+                    tab_id,
+                    sql,
+                    result,
+                } => {
                     if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.running = false;
                         match result {
@@ -859,15 +1019,35 @@ impl DbClientApp {
                                 tab.is_live = true;
                                 tab.exec_ms = res.execution_ms;
                                 tab.columns = res.columns;
-                                tab.rows = res
+                                let rows: Vec<Vec<String>> = res
                                     .rows
                                     .into_iter()
                                     .map(|r| r.into_iter().map(json_value_to_display).collect())
                                     .collect();
+                                let bytes = crate::telemetry::estimate_rows_bytes(&rows);
+                                let row_count = rows.len();
+                                tab.payload_bytes = bytes;
+                                tab.rows = rows;
+                                crate::telemetry::push_query_log(
+                                    &mut self.query_log,
+                                    crate::telemetry::QueryLogEntry::now(
+                                        sql,
+                                        res.execution_ms,
+                                        row_count,
+                                        bytes,
+                                        false,
+                                    ),
+                                    crate::telemetry::DEFAULT_QUERY_LOG_CAPACITY,
+                                );
                                 self.sql_finish_flash.insert(tab_id, Instant::now());
                             }
                             Err(err) => {
                                 let msg = err.to_string();
+                                crate::telemetry::push_query_log(
+                                    &mut self.query_log,
+                                    crate::telemetry::QueryLogEntry::now(sql, 0, 0, 0, true),
+                                    crate::telemetry::DEFAULT_QUERY_LOG_CAPACITY,
+                                );
                                 tab.error = Some(msg.clone());
                                 self.show_toast(msg, true);
                             }
@@ -878,14 +1058,64 @@ impl DbClientApp {
         }
     }
 
+    pub fn is_effective_read_only(&self) -> bool {
+        self.active_connection()
+            .is_some_and(|c| c.environment.is_read_only())
+            && !self.prod_write_unlocked
+    }
+
+    pub fn request_toggle_production_write(&mut self) {
+        if self.prod_write_unlocked {
+            self.prod_write_unlocked = false;
+            if let Some(driver) = &self.active_driver {
+                driver.set_write_unlocked(false);
+            }
+            self.show_toast("Koneksi production dikunci kembali (read-only)", false);
+        } else {
+            self.show_unlock_modal = true;
+            self.unlock_password_input.clear();
+            self.unlock_error = None;
+        }
+    }
+
+    pub fn submit_production_unlock(&mut self) {
+        let Some(conn_id) = self.active_connection().map(|c| c.id.clone()) else {
+            self.unlock_error = Some("Tidak ada koneksi aktif.".into());
+            return;
+        };
+        match keychain::get_password(&conn_id) {
+            Ok(stored) => match crate::telemetry::verify_production_unlock_password(
+                stored.as_deref(),
+                &self.unlock_password_input,
+            ) {
+                Ok(()) => {
+                    self.prod_write_unlocked = true;
+                    if let Some(driver) = &self.active_driver {
+                        driver.set_write_unlocked(true);
+                    }
+                    self.show_unlock_modal = false;
+                    self.unlock_password_input.clear();
+                    self.unlock_error = None;
+                    self.show_toast(
+                        "Akses write production dibuka sementara untuk sesi ini",
+                        false,
+                    );
+                }
+                Err(msg) => {
+                    self.unlock_error = Some(msg.into());
+                }
+            },
+            Err(err) => {
+                self.unlock_error = Some(format!("Gagal membaca Keychain: {err}"));
+            }
+        }
+    }
+
     pub fn can_edit_active_table(&self) -> bool {
         if !self.is_live_connection {
             return false;
         }
-        if self
-            .active_connection()
-            .is_some_and(|c| c.environment.is_read_only())
-        {
+        if self.is_effective_read_only() {
             return false;
         }
         self.tables
@@ -1335,6 +1565,7 @@ impl DbClientApp {
             columns: Vec::new(),
             rows: Vec::new(),
             exec_ms: 0,
+            payload_bytes: 0,
             running: false,
             error: None,
             is_live: self.is_live_connection,
@@ -1353,6 +1584,7 @@ impl DbClientApp {
             columns: src.columns,
             rows: src.rows,
             exec_ms: src.exec_ms,
+            payload_bytes: src.payload_bytes,
             running: false,
             error: None,
             is_live: src.is_live,
@@ -1441,9 +1673,14 @@ impl DbClientApp {
             }
             let tx = self.event_tx.clone();
             let ctx = ctx.clone();
+            let sql_log = sql_raw.clone();
             self.runtime.spawn(async move {
                 let result = driver.query(&sql_raw).await;
-                let _ = tx.send(AsyncEvent::SqlExecuted { tab_id, result });
+                let _ = tx.send(AsyncEvent::SqlExecuted {
+                    tab_id,
+                    sql: sql_log,
+                    result,
+                });
                 ctx.request_repaint();
             });
             return;
@@ -1632,6 +1869,93 @@ impl App for DbClientApp {
 
         // Keyboard shortcuts cheat-sheet overlay (Cmd+/)
         ui::fx::show_shortcuts_modal(&ctx, &mut self.show_shortcuts_modal);
+
+        // Production write unlock modal (verifies against OS Keychain password)
+        if self.show_unlock_modal {
+            let p = crate::theme::palette();
+            let neo = crate::theme::is_neo();
+            let bw = crate::theme::border_width();
+            let mut close_modal = false;
+            let mut submit_unlock = false;
+            egui::Area::new(egui::Id::unique("prod_unlock_backdrop"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(egui::Pos2::ZERO)
+                .show(&ctx, |ui| {
+                    let screen = ctx.content_rect();
+                    ui.painter().rect_filled(
+                        screen,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 110),
+                    );
+                    let (_r, _resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                });
+            egui::Area::new(egui::Id::unique("prod_unlock_card"))
+                .order(egui::Order::Tooltip)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(&ctx, |ui| {
+                    egui::Frame::NONE
+                        .fill(p.bg)
+                        .stroke(egui::Stroke::new(bw, p.badge_prod_bg))
+                        .corner_radius(egui::CornerRadius::same(if neo { 0 } else { 8 }))
+                        .inner_margin(egui::Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_width(380.0);
+                            ui.label(
+                                egui::RichText::new("Unlock Write Production")
+                                    .font(crate::theme::font_sans_semibold(14.5))
+                                    .color(p.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "Masukkan password koneksi yang tersimpan di Keychain untuk membuka akses write sementara pada sesi ini. Akan otomatis terkunci kembali saat disconnect.",
+                                )
+                                .font(crate::theme::font_sans_medium(crate::theme::font::SMALL))
+                                .color(p.secondary),
+                            );
+                            ui.add_space(10.0);
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut self.unlock_password_input)
+                                    .password(true)
+                                    .hint_text("Password koneksi (Keychain)")
+                                    .font(crate::theme::font_mono(crate::theme::font::MONO))
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(egui::Vec2::new(0.0, crate::theme::control_h() + 4.0))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .margin(egui::Margin::symmetric(crate::theme::size::PAD_X as i8, 0)),
+                            );
+                            if te.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                submit_unlock = true;
+                            }
+                            if let Some(err) = &self.unlock_error {
+                                ui.add_space(6.0);
+                                ui.label(
+                                    egui::RichText::new(err)
+                                        .font(crate::theme::font_sans_medium(crate::theme::font::SMALL))
+                                        .color(egui::Color32::from_rgb(0x9b, 0x1c, 0x1c)),
+                                );
+                            }
+                            ui.add_space(14.0);
+                            ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if crate::theme::primary_button(ui, "Verifikasi & Buka").clicked() {
+                                        submit_unlock = true;
+                                    }
+                                    if crate::theme::secondary_button(ui, "Batal").clicked() {
+                                        close_modal = true;
+                                    }
+                                });
+                            });
+                        });
+                });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || close_modal {
+                self.show_unlock_modal = false;
+                self.unlock_password_input.clear();
+                self.unlock_error = None;
+            } else if submit_unlock {
+                self.submit_production_unlock();
+            }
+        }
 
         // Destructive SQL confirmation guard modal
         if let Some((sql, reason)) = self.pending_dangerous_sql.clone()

@@ -169,6 +169,9 @@ pub trait DbDriver: Send + Sync {
     async fn query(&self, sql: &str) -> Result<QueryResult, AppError>;
 
     async fn apply_changes(&self, changes: &[RowChange]) -> Result<ApplyChangesResult, AppError>;
+
+    /// Temporarily overrides read-only protection on a `production` connection for this session.
+    fn set_write_unlocked(&self, _unlocked: bool) {}
 }
 
 /// Quotes a PostgreSQL identifier safely by doubling embedded double quotes.

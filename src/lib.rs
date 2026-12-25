@@ -1,4 +1,5 @@
 pub mod app;
+pub mod autocomplete;
 pub mod decode;
 pub mod driver;
 pub mod error;
@@ -8,5 +9,6 @@ pub mod mysql;
 pub mod postgres;
 pub mod query_builder;
 pub mod store;
+pub mod telemetry;
 pub mod theme;
 pub mod ui;

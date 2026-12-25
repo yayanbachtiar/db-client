@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -22,11 +24,16 @@ pub struct ConnectionTestResult {
 pub struct PostgresDriver {
     pool: PgPool,
     environment: Environment,
+    write_unlocked: Arc<AtomicBool>,
 }
 
 impl PostgresDriver {
     pub fn environment(&self) -> Environment {
         self.environment
+    }
+
+    pub fn is_write_unlocked(&self) -> bool {
+        self.write_unlocked.load(Ordering::Relaxed)
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -205,6 +212,7 @@ impl DbDriver for PostgresDriver {
         Ok(Self {
             pool,
             environment: config.environment,
+            write_unlocked: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -289,8 +297,12 @@ impl DbDriver for PostgresDriver {
         })
     }
 
+    fn set_write_unlocked(&self, unlocked: bool) {
+        self.write_unlocked.store(unlocked, Ordering::Relaxed);
+    }
+
     async fn apply_changes(&self, changes: &[RowChange]) -> Result<ApplyChangesResult, AppError> {
-        if self.environment.is_read_only() {
+        if self.environment.is_read_only() && !self.is_write_unlocked() {
             return Err(AppError::ReadOnlyConnection);
         }
         if changes.is_empty() {
@@ -310,6 +322,13 @@ impl DbDriver for PostgresDriver {
             .begin()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
+
+        if self.environment.is_read_only() && self.is_write_unlocked() {
+            sqlx::query("SET LOCAL TRANSACTION READ WRITE")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| AppError::Database(e.to_string()))?;
+        }
 
         let mut total_affected: u64 = 0;
         let mut previews = Vec::with_capacity(built_statements.len());
@@ -405,6 +424,7 @@ mod tests {
         let driver = PostgresDriver {
             pool,
             environment: Environment::Production,
+            write_unlocked: Arc::new(AtomicBool::new(false)),
         };
         let err = driver.apply_changes(&[]).await.unwrap_err();
         assert!(matches!(err, AppError::ReadOnlyConnection));

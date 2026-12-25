@@ -21,7 +21,7 @@ const SQL_KEYWORDS: &[&str] = &[
     "FALSE",
 ];
 
-fn highlight_sql(text: &str) -> LayoutJob {
+pub fn highlight_sql(text: &str) -> LayoutJob {
     let p = palette();
     let mut job = LayoutJob::default();
     let font = font_mono(13.0);
@@ -189,6 +189,23 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             .font(font_sans_semibold(font::BODY))
                             .color(p.text),
                     );
+                    if conn.environment.is_read_only() {
+                        let lbl = if app.prod_write_unlocked {
+                            "WRITE UNLOCKED"
+                        } else {
+                            "read-only"
+                        };
+                        if secondary_button_sized(ui, lbl, 0.0, control_h() - 2.0)
+                            .on_hover_text(if app.prod_write_unlocked {
+                                "Klik untuk mengunci kembali ke read-only"
+                            } else {
+                                "Klik untuk membuka akses write sementara (verifikasi Keychain)"
+                            })
+                            .clicked()
+                        {
+                            app.request_toggle_production_write();
+                        }
+                    }
                 }
                 ui.label(
                     RichText::new(&active_title)
@@ -671,14 +688,103 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     });
                 });
 
-            // Editor box
+            // Editor box + VSCode/TablePlus-style floating autocomplete dropdown
             let editor_h = 200.0;
+            let editor_id = egui::Id::unique(("sql_editor_input", active_id));
+            let ac_state_id = egui::Id::unique(("sql_ac_state", active_id));
+
+            #[derive(Clone, Default)]
+            struct AcPopupState {
+                open: bool,
+                selected: usize,
+                items: Vec<crate::autocomplete::CompletionItem>,
+                last_cursor: usize,
+                last_caret_pos: Option<egui::Pos2>,
+                dismissed_sql: Option<String>,
+            }
+
+            let mut ac_state: AcPopupState = ctx
+                .memory(|m| m.data.get_temp::<AcPopupState>(ac_state_id))
+                .unwrap_or_default();
+
+            let editor_has_focus_before = ctx.memory(|m| m.has_focus(editor_id));
+            let manual_trigger = ctx.input_mut(|i| {
+                let ctrl_space = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::CTRL,
+                    egui::Key::Space,
+                ));
+                let alt_space = i.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::ALT,
+                    egui::Key::Space,
+                ));
+                let esc_open = editor_has_focus_before
+                    && !ac_state.open
+                    && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape);
+                ctrl_space || alt_space || esc_open
+            });
+            if manual_trigger {
+                ac_state.dismissed_sql = None;
+                ac_state.open = true;
+            }
+
+            // Intercept ArrowUp / ArrowDown / Tab / Enter / Escape BEFORE TextEdit consumes them!
+            let mut apply_text_now: Option<String> = None;
+            if ac_state.open && !ac_state.items.is_empty() {
+                let len = ac_state.items.len();
+                let pressed_down = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
+                let pressed_up = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp));
+                let pressed_esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let pressed_tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab));
+                let pressed_enter = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+                if pressed_down {
+                    ac_state.selected = (ac_state.selected + 1) % len;
+                } else if pressed_up {
+                    ac_state.selected = (ac_state.selected + len - 1) % len;
+                } else if pressed_esc {
+                    ac_state.open = false;
+                    ac_state.dismissed_sql = Some(app.active_sql_tab().sql.clone());
+                } else if pressed_tab || pressed_enter {
+                    let idx = ac_state.selected.min(len - 1);
+                    apply_text_now = Some(ac_state.items[idx].insert_text.clone());
+                }
+            }
+
+            // Helper to replace prefix in active SQL tab & move TextEdit caret accurately.
+            let apply_ac_replacement = |app: &mut DbClientApp,
+                                        ctx: &egui::Context,
+                                        ac: &mut AcPopupState,
+                                        insert_text: &str| {
+                let sql_now = app.active_sql_tab().sql.clone();
+                let cursor_now = ac.last_cursor.min(sql_now.chars().count());
+                let (updated, new_cursor) =
+                    crate::autocomplete::apply_completion(&sql_now, cursor_now, insert_text);
+                app.active_sql_tab_mut().sql = updated.clone();
+                if let Some(mut state) = egui::TextEdit::load_state(ctx, editor_id) {
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                        egui::text::CCursor::new(new_cursor),
+                    )));
+                    state.store(ctx, editor_id);
+                }
+                ac.last_cursor = new_cursor;
+                ac.selected = 0;
+                ac.open = false;
+                ac.items.clear();
+                ac.dismissed_sql = Some(updated);
+                ctx.memory_mut(|m| m.request_focus(editor_id));
+            };
+
+            if let Some(text) = apply_text_now {
+                apply_ac_replacement(app, &ctx, &mut ac_state, &text);
+            }
+
+            let mut editor_output_opt = None;
             egui::Frame::NONE
                 .fill(p.bg)
                 .inner_margin(Margin::symmetric(16, 12))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(editor_h - 24.0)
+                        .max_height((editor_h - 46.0_f32).max(90.0))
                         .show(ui, |ui| {
                             let mut layouter =
                                 |ui: &egui::Ui, string: &dyn egui::TextBuffer, wrap_width: f32| {
@@ -687,23 +793,210 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     ui.fonts_mut(|f| f.layout_job(job))
                                 };
                             let tab = app.active_sql_tab_mut();
-                            ui.add(
-                                TextEdit::multiline(&mut tab.sql)
-                                    .frame(egui::Frame::NONE)
-                                    .desired_width(f32::INFINITY)
-                                    .desired_rows(8)
-                                    .font(font_mono(13.0))
-                                    .hint_text("Tulis query SQL di sini...")
-                                    .layouter(&mut layouter),
-                            );
+                            let out = TextEdit::multiline(&mut tab.sql)
+                                .id(editor_id)
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(7)
+                                .font(font_mono(13.0))
+                                .hint_text("Tulis query SQL di sini... (Alt+Space / Ctrl+Space untuk autocomplete)")
+                                .layouter(&mut layouter)
+                                .show(ui);
+                            editor_output_opt = Some(out);
                         });
                 });
 
-            let (row_count, exec_ms, running, error_msg, is_live, cols, rows) = {
+            // Refresh autocomplete suggestions from the latest editor cursor & caret position.
+            if let Some(out) = editor_output_opt {
+                let sql_snapshot = app.active_sql_tab().sql.clone();
+                let cursor_char: usize = out
+                    .cursor_range
+                    .map(|r| r.primary.index.0)
+                    .unwrap_or_else(|| sql_snapshot.chars().count());
+                ac_state.last_cursor = cursor_char;
+
+                if let Some(range) = out.cursor_range {
+                    let caret_rect = out.galley.pos_from_cursor(range.primary);
+                    let pos = out.galley_pos + caret_rect.left_bottom().to_vec2();
+                    ac_state.last_caret_pos = Some(egui::pos2(pos.x, pos.y + 4.0));
+                } else {
+                    ac_state.last_caret_pos = Some(egui::pos2(
+                        out.response.rect.left(),
+                        out.response.rect.bottom(),
+                    ));
+                }
+
+                if out.response.changed() {
+                    ac_state.dismissed_sql = None;
+                }
+
+                let refs = crate::autocomplete::extract_referenced_tables(&sql_snapshot);
+                if (out.response.has_focus() || manual_trigger) && !refs.is_empty() {
+                    app.ensure_columns_loaded(&refs, &ctx);
+                }
+
+                let (_, prefix) =
+                    crate::autocomplete::extract_word_prefix(&sql_snapshot, cursor_char);
+                let dismissed_here =
+                    ac_state.dismissed_sql.as_deref() == Some(sql_snapshot.as_str());
+                let should_show = (out.response.has_focus() || ac_state.open)
+                    && !dismissed_here
+                    && (manual_trigger || prefix.len() >= 2 || prefix.contains('.'));
+
+                if should_show {
+                    let items = crate::autocomplete::suggest(
+                        &sql_snapshot,
+                        cursor_char,
+                        &app.tables,
+                        &app.table_columns_cache,
+                        8,
+                    );
+                    if items.is_empty() {
+                        ac_state.open = false;
+                        ac_state.items.clear();
+                    } else {
+                        ac_state.open = true;
+                        ac_state.selected = ac_state.selected.min(items.len() - 1);
+                        ac_state.items = items;
+                    }
+                } else if !ac_state.open {
+                    ac_state.items.clear();
+                } else if !out.response.has_focus() && !manual_trigger {
+                    // Close only when user clicks completely outside the popup (handled after popup frame).
+                }
+            }
+
+            // Render floating context-menu-style autocomplete dropdown below the caret.
+            if ac_state.open && !ac_state.items.is_empty() {
+                let screen = ctx.content_rect();
+                let popup_w = 290.0_f32;
+                let row_h = 24.0_f32;
+                let mut popup_pos = ac_state
+                    .last_caret_pos
+                    .unwrap_or_else(|| egui::pos2(screen.left() + 40.0, screen.top() + 180.0));
+                if popup_pos.x + popup_w > screen.right() - 8.0 {
+                    popup_pos.x = (screen.right() - popup_w - 8.0).max(screen.left() + 8.0);
+                }
+                let popup_h = (ac_state.items.len() as f32 * row_h + 12.0).min(240.0);
+                if popup_pos.y + popup_h > screen.bottom() - 8.0 {
+                    popup_pos.y = (popup_pos.y - popup_h - 24.0).max(screen.top() + 8.0);
+                }
+
+                let mut clicked_insert: Option<String> = None;
+                let mut hovered_any = false;
+                let area_resp = egui::Area::new(egui::Id::unique(("sql_ac_popup", active_id)))
+                    .order(egui::Order::Tooltip)
+                    .fixed_pos(popup_pos)
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(p.bg)
+                            .stroke(Stroke::new(bw, p.border))
+                            .corner_radius(CornerRadius::same(if _neo { 0 } else { 6 }))
+                            .shadow(if _neo {
+                                egui::Shadow {
+                                    offset: [3, 3],
+                                    blur: 0,
+                                    spread: 0,
+                                    color: Color32::BLACK,
+                                }
+                            } else {
+                                egui::Shadow {
+                                    offset: [0, 6],
+                                    blur: 16,
+                                    spread: 0,
+                                    color: Color32::from_rgba_unmultiplied(15, 23, 42, 42),
+                                }
+                            })
+                            .inner_margin(Margin::symmetric(4, 4))
+                            .show(ui, |ui| {
+                                ui.set_width(popup_w);
+                                for (idx, item) in ac_state.items.iter().enumerate() {
+                                    let is_sel = idx == ac_state.selected;
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(popup_w, row_h),
+                                        Sense::click(),
+                                    );
+                                    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    if resp.hovered() {
+                                        hovered_any = true;
+                                        ac_state.selected = idx;
+                                    }
+                                    if is_sel {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::same(if _neo { 0 } else { 4 }),
+                                            p.accent,
+                                        );
+                                    }
+                                    let badge_fg = if is_sel {
+                                        p.on_accent
+                                    } else {
+                                        match item.kind {
+                                            crate::autocomplete::CompletionKind::Keyword => {
+                                                p.sql_keyword
+                                            }
+                                            crate::autocomplete::CompletionKind::Table => {
+                                                p.badge_staging_fg
+                                            }
+                                            crate::autocomplete::CompletionKind::Column => {
+                                                p.badge_local_fg
+                                            }
+                                        }
+                                    };
+                                    let label_fg = if is_sel { p.on_accent } else { p.text };
+                                    let detail_fg = if is_sel { p.on_accent } else { p.muted };
+
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 8.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        item.kind.badge(),
+                                        font_mono_medium(font::SMALL),
+                                        badge_fg,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.left() + 38.0, rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &item.label,
+                                        font_mono_medium(font::MONO),
+                                        label_fg,
+                                    );
+                                    ui.painter().text(
+                                        egui::pos2(rect.right() - 8.0, rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &item.detail,
+                                        font_sans_medium(font::SMALL),
+                                        detail_fg,
+                                    );
+                                    if resp.clicked() {
+                                        clicked_insert = Some(item.insert_text.clone());
+                                    }
+                                }
+                            });
+                    })
+                    .response;
+
+                if let Some(insert_text) = clicked_insert {
+                    apply_ac_replacement(app, &ctx, &mut ac_state, &insert_text);
+                } else if ctx.input(|i| i.pointer.any_pressed())
+                    && !hovered_any
+                    && !area_resp.contains_pointer()
+                {
+                    // Clicked outside popup — let TextEdit focus determine if it stays closed.
+                    let editor_has_focus = ctx.memory(|m| m.has_focus(editor_id));
+                    if !editor_has_focus {
+                        ac_state.open = false;
+                    }
+                }
+            }
+
+            ctx.memory_mut(|m| m.data.insert_temp(ac_state_id, ac_state));
+
+            let (row_count, exec_ms, payload_bytes, running, error_msg, is_live, cols, rows) = {
                 let tab = app.active_sql_tab();
                 (
                     tab.rows.len(),
                     tab.exec_ms,
+                    tab.payload_bytes,
                     tab.running,
                     tab.error.clone(),
                     tab.is_live,
@@ -784,11 +1077,25 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .inner_margin(Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!("{exec_ms} ms"))
-                                            .font(font_mono_medium(11.0))
-                                            .color(badge_fg),
+                                        RichText::new(format!(
+                                            "{exec_ms} ms · {}",
+                                            crate::telemetry::format_bytes(payload_bytes)
+                                        ))
+                                        .font(font_mono_medium(font::SMALL))
+                                        .color(badge_fg),
                                     );
                                 });
+                            let sql_log_lbl = if app.show_query_log {
+                                "Hide Query"
+                            } else {
+                                "Show Query"
+                            };
+                            if secondary_button_sized(ui, sql_log_lbl, 0.0, control_h() - 2.0)
+                                .on_hover_text("Tampilkan/sembunyikan log query terakhir")
+                                .clicked()
+                            {
+                                app.show_query_log = !app.show_query_log;
+                            }
                             if !rows.is_empty() {
                                 if link_button(ui, "SQL").clicked() {
                                     let tbl = if app.active_table.is_empty() {
@@ -997,6 +1304,85 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     });
                     if let Some(msg) = copied_toast {
                         app.show_toast(msg, false);
+                    }
+                });
+        });
+
+    if app.show_query_log {
+        show_query_log_drawer(app, ui);
+    }
+}
+
+/// Reusable TablePlus-style collapsible Query Log drawer (timestamp, latency, size, highlighted SQL).
+pub fn show_query_log_drawer(app: &mut DbClientApp, ui: &mut egui::Ui) {
+    let p = palette();
+    let bw = border_width();
+    let ctx = ui.ctx().clone();
+
+    egui::Panel::bottom("query_log_drawer")
+        .exact_size(148.0)
+        .resizable(true)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(Stroke::new(bw, p.border))
+                .inner_margin(Margin::symmetric(12, 6)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!("Query Log ({})", app.query_log.len()))
+                        .font(font_sans_semibold(font::SMALL))
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if link_button(ui, "×").clicked() {
+                        app.show_query_log = false;
+                    }
+                    if link_button(ui, "Clear").clicked() {
+                        app.query_log.clear();
+                    }
+                    if let Some(latest) = app.query_log.first()
+                        && link_button(ui, "Copy Latest").clicked()
+                    {
+                        ctx.copy_text(latest.sql.clone());
+                        app.show_toast("Query terakhir disalin", false);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if app.query_log.is_empty() {
+                        ui.label(
+                            RichText::new("Belum ada query yang dieksekusi pada sesi ini.")
+                                .font(font_mono(font::SMALL))
+                                .color(p.muted),
+                        );
+                    } else {
+                        for entry in &app.query_log {
+                            let status_color = if entry.is_error {
+                                Color32::from_rgb(0x9b, 0x1c, 0x1c)
+                            } else {
+                                p.badge_local_fg
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "-- {} · {} ms · {} · {} baris",
+                                    entry.timestamp,
+                                    entry.execution_ms,
+                                    crate::telemetry::format_bytes(entry.payload_bytes),
+                                    entry.row_count
+                                ))
+                                .font(font_mono(font::SMALL))
+                                .color(status_color),
+                            );
+                            let job = highlight_sql(&entry.sql);
+                            ui.label(job);
+                            ui.add_space(4.0);
+                        }
                     }
                 });
         });

@@ -4,8 +4,8 @@ use crate::app::{ConnFeedback, DbClientApp, Screen};
 use crate::driver::{DbKind, Environment};
 use crate::theme::{
     border_width, control_h, density_toggle_button, env_badge, font, font_mono, font_sans_medium,
-    font_sans_semibold, is_neo, link_button, palette, primary_button_busy, secondary_button, size,
-    stroke, theme_toggle_button,
+    font_sans_semibold, is_neo, link_button, palette, primary_button_busy, secondary_button,
+    secondary_button_sized, size, stroke, theme_toggle_button, truncate_text,
 };
 use crate::ui::fx;
 
@@ -15,15 +15,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let bw = border_width();
     let ctx = ui.ctx().clone();
 
-    // Saved connections sidebar
+    // Saved connections sidebar (TablePlus-inspired scannable list with isolated actions)
     egui::Panel::left("connections_sidebar")
-        .exact_size(248.0)
+        .exact_size(296.0)
         .resizable(false)
         .frame(
             egui::Frame::NONE
                 .fill(p.panel)
                 .stroke(Stroke::new(bw, p.border))
-                .inner_margin(Margin::symmetric(16, 16)),
+                .inner_margin(Margin::symmetric(12, 12)),
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -36,117 +36,249 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     density_toggle_button(ui);
                 });
             });
-            ui.add_space(16.0);
+            ui.add_space(12.0);
+
+            // Search + New connection button row (stored in egui temp state)
+            let search_state_id = egui::Id::unique("conn_sidebar_search");
+            let mut search_query = ui
+                .ctx()
+                .memory(|m| m.data.get_temp::<String>(search_state_id).unwrap_or_default());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if secondary_button_sized(ui, "+", control_h(), control_h())
+                    .on_hover_text("Koneksi baru")
+                    .clicked()
+                {
+                    app.cancel_edit_connection();
+                }
+                let search_w = (ui.available_width()).max(80.0);
+                ui.add(
+                    TextEdit::singleline(&mut search_query)
+                        .hint_text("Cari koneksi...")
+                        .font(font_sans_medium(font::SMALL))
+                        .desired_width(search_w)
+                        .min_size(Vec2::new(search_w, control_h()))
+                        .align(egui::Align2::LEFT_CENTER)
+                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
+                );
+            });
+            ui.ctx()
+                .memory_mut(|m| m.data.insert_temp(search_state_id, search_query.clone()));
+
+            ui.add_space(10.0);
             ui.label(
                 RichText::new("Koneksi tersimpan")
-                    .font(font_sans_semibold(13.0))
-                    .color(p.text),
+                    .font(font_sans_semibold(font::SMALL))
+                    .color(p.secondary),
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
 
-            let conns = app.connections.clone();
-            if conns.is_empty() {
+            let q = search_query.trim().to_lowercase();
+            let conns: Vec<_> = app
+                .connections
+                .iter()
+                .filter(|c| {
+                    q.is_empty()
+                        || c.name.to_lowercase().contains(&q)
+                        || c.host.to_lowercase().contains(&q)
+                        || c.database.to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+
+            if app.connections.is_empty() {
                 ui.label(
                     RichText::new("Belum ada koneksi tersimpan.\nTambahkan koneksi baru di kanan.")
-                        .font(font_sans_medium(12.0))
+                        .font(font_sans_medium(font::BODY))
+                        .color(p.muted),
+                );
+            } else if conns.is_empty() {
+                ui.label(
+                    RichText::new("Tidak ada koneksi yang cocok.")
+                        .font(font_sans_medium(font::SMALL))
                         .color(p.muted),
                 );
             }
+
             let active_id = app.active_connection_id.clone();
-            for conn in conns {
-                let selected = conn.id == active_id;
-                let card_id = egui::Id::unique(("conn_card", &conn.id));
-                let was_hovered = ui
-                    .ctx()
-                    .memory(|m| m.data.get_temp::<bool>(card_id).unwrap_or(false));
-                let hover_t = fx::anim_bool(ui.ctx(), card_id.with("hover"), was_hovered, 0.14);
-                let base_border = if selected {
-                    fx::env_accent_color(conn.environment)
-                } else {
-                    p.border
-                };
-                let border_c = if selected {
-                    base_border
-                } else {
-                    fx::lerp_color(base_border, p.accent, hover_t * 0.7)
-                };
-                let bg_c = fx::lerp_color(
-                    p.bg,
-                    Color32::from_rgb(0xf4, 0xf7, 0xff),
-                    hover_t * 0.75,
-                );
-                let mut edit_conn = None;
-                let mut delete_conn_id = None;
-                let frame = egui::Frame::NONE
-                    .fill(if neo { Color32::WHITE } else { bg_c })
-                    .stroke(Stroke::new(bw, border_c))
-                    .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
-                    .shadow(if neo {
-                        egui::Shadow {
-                            offset: [2, 2],
-                            blur: 0,
-                            spread: 0,
-                            color: Color32::BLACK,
-                        }
-                    } else {
-                        egui::Shadow::NONE
-                    })
-                    .inner_margin(Margin::symmetric(10, 8))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            if selected {
-                                fx::pulsing_dot(
-                                    ui,
-                                    fx::env_accent_color(conn.environment),
-                                    app.is_live_connection,
-                                );
+            let editing_id = app.editing_conn_id.clone();
+
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for conn in conns {
+                        let is_active = conn.id == active_id && app.is_live_connection;
+                        let is_editing = editing_id.as_deref() == Some(conn.id.as_str());
+                        let border_c = if is_editing {
+                            p.accent
+                        } else if is_active {
+                            fx::env_accent_color(conn.environment)
+                        } else {
+                            p.border
+                        };
+                        let bg_c = if is_editing {
+                            if neo {
+                                Color32::from_rgb(0xff, 0xf2, 0xc2)
+                            } else {
+                                Color32::from_rgb(0xed, 0xf3, 0xff)
                             }
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new(&conn.name)
-                                        .font(font_sans_medium(13.0))
-                                        .color(p.text),
-                                );
+                        } else if neo {
+                            Color32::WHITE
+                        } else {
+                            p.bg
+                        };
+
+                        let mut connect_now = false;
+                        let mut edit_conn = None;
+                        let mut delete_conn_id = None;
+
+                        egui::Frame::NONE
+                            .fill(bg_c)
+                            .stroke(Stroke::new(
+                                if is_editing || is_active { bw } else { stroke::THIN },
+                                border_c,
+                            ))
+                            .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                            .shadow(if neo {
+                                egui::Shadow {
+                                    offset: [2, 2],
+                                    blur: 0,
+                                    spread: 0,
+                                    color: Color32::BLACK,
+                                }
+                            } else {
+                                egui::Shadow::NONE
+                            })
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+
+                                // Info header (ONLY this region handles double-click connect & context menu)
+                                let header_resp = ui
+                                    .horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        if is_active {
+                                            fx::pulsing_dot(
+                                                ui,
+                                                fx::env_accent_color(conn.environment),
+                                                true,
+                                            );
+                                        }
+                                        fx::engine_badge(ui, conn.kind);
+
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            let row_w = ui.available_width();
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                let max_name_w = (row_w - 78.0).max(40.0);
+                                                let name_font = font_sans_semibold(font::BODY);
+                                                let name_lbl = truncate_text(
+                                                    ui.painter(),
+                                                    &conn.name,
+                                                    &name_font,
+                                                    p.text,
+                                                    max_name_w,
+                                                );
+                                                ui.label(
+                                                    RichText::new(name_lbl)
+                                                        .font(name_font)
+                                                        .color(p.text),
+                                                );
+                                                env_badge(ui, conn.environment);
+                                            });
+
+                                            let subtitle = if conn.database.is_empty() {
+                                                format!("{}:{}", conn.host, conn.port)
+                                            } else {
+                                                format!("{}:{} · {}", conn.host, conn.port, conn.database)
+                                            };
+                                            let sub_font = font_mono(font::SMALL);
+                                            let sub_lbl = truncate_text(
+                                                ui.painter(),
+                                                &subtitle,
+                                                &sub_font,
+                                                p.muted,
+                                                row_w,
+                                            );
+                                            ui.label(
+                                                RichText::new(sub_lbl)
+                                                    .font(sub_font)
+                                                    .color(p.muted),
+                                            );
+                                        });
+                                    })
+                                    .response;
+
+                                let info_interact = ui
+                                    .interact(
+                                        header_resp.rect,
+                                        egui::Id::unique(("conn_info", &conn.id)),
+                                        Sense::click(),
+                                    )
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Double-click untuk hubungkan · Klik kanan untuk menu");
+
+                                if info_interact.double_clicked() && !app.conn_busy {
+                                    connect_now = true;
+                                }
+                                info_interact.context_menu(|ui| {
+                                    if ui
+                                        .add_enabled(!app.conn_busy, egui::Button::new("Hubungkan"))
+                                        .clicked()
+                                    {
+                                        connect_now = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Edit").clicked() {
+                                        edit_conn = Some(conn.clone());
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Hapus").clicked() {
+                                        delete_conn_id = Some(conn.id.clone());
+                                        ui.close();
+                                    }
+                                });
+
+                                ui.add_space(6.0);
+
+                                // Isolated action row (NEVER covered by row click handler)
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
-                                    fx::engine_badge(ui, conn.kind);
-                                    ui.label(
-                                        RichText::new(format!("{}:{}", conn.host, conn.port))
-                                            .font(font_mono(10.5))
-                                            .color(p.muted),
-                                    );
+                                    if ui
+                                        .add_enabled_ui(!app.conn_busy, |ui| {
+                                            secondary_button_sized(
+                                                ui,
+                                                "Hubungkan",
+                                                0.0,
+                                                control_h() - 2.0,
+                                            )
+                                            .clicked()
+                                        })
+                                        .inner
+                                    {
+                                        connect_now = true;
+                                    }
+                                    if link_button(ui, "Edit").clicked() {
+                                        edit_conn = Some(conn.clone());
+                                    }
+                                    if link_button(ui, "Hapus").clicked() {
+                                        delete_conn_id = Some(conn.id.clone());
+                                    }
                                 });
                             });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                env_badge(ui, conn.environment);
-                            });
-                        });
+
+                        if let Some(c) = edit_conn {
+                            app.load_connection_to_form(&c);
+                        } else if let Some(id) = delete_conn_id {
+                            app.pending_delete_conn = Some((id, conn.name.clone()));
+                        } else if connect_now && !app.conn_busy {
+                            app.request_connect_saved(conn, ctx.clone());
+                        }
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if link_button(ui, "Edit").clicked() {
-                                edit_conn = Some(conn.clone());
-                            }
-                            if link_button(ui, "Hapus").clicked() {
-                                delete_conn_id = Some(conn.id.clone());
-                            }
-                        });
-                    });
-                let card_resp = frame
-                    .response
-                    .interact(Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand);
-                ui.ctx()
-                    .memory_mut(|m| m.data.insert_temp(card_id, card_resp.hovered()));
-                if let Some(c) = edit_conn {
-                    app.load_connection_to_form(&c);
-                } else if let Some(id) = delete_conn_id {
-                    app.pending_delete_conn = Some((id, conn.name.clone()));
-                } else if !app.conn_busy && card_resp.clicked() {
-                    app.request_connect_saved(conn, ctx.clone());
-                }
-                ui.add_space(8.0);
-            }
+                    }
+                });
         });
 
     // Centered connection form

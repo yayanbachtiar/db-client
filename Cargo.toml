@@ -1,6 +1,6 @@
 [package]
 name = "db-client"
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 description = "Fast, native PostgreSQL desktop client built with Rust and egui"
 authors = ["yayanbachtiar"]
@@ -36,6 +36,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "postgres",
     "mysql",
     "tls-rustls-ring-native-roots",
+    "bigdecimal",
     "json",
     "uuid",
     "chrono",

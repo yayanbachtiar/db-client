@@ -5,6 +5,28 @@ All notable changes to **DB Client** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-25
+
+### Added
+- **Context-aware SQL Autocomplete** (`src/autocomplete.rs`) with floating TablePlus/VSCode-style dropdown in the SQL Editor:
+  - Scans the entire query (`FROM`, `JOIN`, `UPDATE`, `INTO`), including clauses **after** the cursor (e.g. `SELECT id, name, pho FROM user LIMIT 50`).
+  - Supports table aliases and dot-triggers (`u.`).
+  - Automatically and lazily fetches column metadata (`ActiveDriver::list_columns`) for referenced tables not yet opened in the Data Grid.
+  - Case-insensitive table/column cache lookup (including `schema.table` keys) with prefix matches ranked ahead of substring matches.
+  - Multiple manual trigger shortcuts: **`Alt+Space`**, **`Ctrl+Space`**, and **`Esc`** toggle (TablePlus convention), with `↑`/`↓`, `Tab`/`Enter` to accept, and `Esc` to dismiss.
+- **Query Telemetry & Production Write Unlock** (`src/telemetry.rs`):
+  - Execution log drawer ("Show Query") with timestamp, duration, row count, payload size estimate, and error indicator.
+  - Session-scoped temporary write unlock (`set_write_unlocked`) for `production` connections.
+- **TablePlus-inspired Connections sidebar** with search filter, scannable layout, and isolated action buttons.
+
+### Fixed
+- **MySQL & PostgreSQL decoding** (`src/decode.rs`): added `BigDecimal` support (`DECIMAL`/`NEWDECIMAL`/`NUMERIC`), MySQL `YEAR`, `BIT`, `BINARY`/`VARBINARY`/`BLOB`/`GEOMETRY`, and PostgreSQL `OID` decoding.
+
+## [0.1.1] - 2026-12-25
+
+### Changed
+- Unified UI sizing, added density mode, DMG packaging script (`scripts/build-dmg.sh`), and macOS GitHub Actions release workflow (`.github/workflows/release.yml` on `macos-latest`).
+
 ## [0.1.0] - 2026-12-25
 
 ### Added

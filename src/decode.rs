@@ -5,7 +5,7 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 use serde_json::Value;
 use sqlx::mysql::MySqlRow;
 use sqlx::postgres::{PgRow, PgValueRef};
-use sqlx::types::Json;
+use sqlx::types::{BigDecimal, Json};
 use sqlx::{Column, Row, TypeInfo, ValueRef};
 use uuid::Uuid;
 
@@ -85,9 +85,23 @@ pub fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> Value {
             .map(decode_float)
             .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
         "DECIMAL" | "NEWDECIMAL" => row
-            .try_get::<String, _>(idx)
-            .map(|s| decode_numeric_text(&s))
+            .try_get::<BigDecimal, _>(idx)
+            .map(|d| decode_numeric_text(&d.to_string()))
+            .or_else(|_| row.try_get::<String, _>(idx).map(|s| decode_numeric_text(&s)))
             .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "YEAR" => row
+            .try_get::<u16, _>(idx)
+            .map(|y| Value::Number(u64::from(y).into()))
+            .or_else(|_| row.try_get::<u32, _>(idx).map(|y| Value::Number(u64::from(y).into())))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "BIT" => row
+            .try_get::<u64, _>(idx)
+            .map(|b| Value::Number(b.into()))
+            .or_else(|_| row.try_get::<bool, _>(idx).map(Value::Bool))
+            .unwrap_or_else(|_| decode_mysql_fallback(row, idx)),
+        "BINARY" | "VARBINARY" | "TINYBLOB" | "BLOB" | "MEDIUMBLOB" | "LONGBLOB" | "GEOMETRY" => {
+            decode_mysql_bytes(row, idx)
+        }
         "JSON" => row
             .try_get::<Json<Value>, _>(idx)
             .map(|j| j.0)
@@ -117,6 +131,16 @@ pub fn decode_mysql_cell(row: &MySqlRow, idx: usize) -> Value {
     }
 }
 
+fn decode_mysql_bytes(row: &MySqlRow, idx: usize) -> Value {
+    if let Ok(bytes) = row.try_get::<Vec<u8>, _>(idx) {
+        if let Ok(s) = String::from_utf8(bytes.clone()) {
+            return Value::String(s);
+        }
+        return Value::String(format!("<binary {} bytes>", bytes.len()));
+    }
+    decode_mysql_fallback(row, idx)
+}
+
 fn decode_mysql_fallback(row: &MySqlRow, idx: usize) -> Value {
     if let Ok(s) = row.try_get::<String, _>(idx) {
         return Value::String(s);
@@ -126,6 +150,15 @@ fn decode_mysql_fallback(row: &MySqlRow, idx: usize) -> Value {
             return Value::String(s);
         }
         return Value::String(format!("<binary {} bytes>", bytes.len()));
+    }
+    if let Ok(n) = row.try_get::<u64, _>(idx) {
+        return Value::Number(n.into());
+    }
+    if let Ok(n) = row.try_get::<i64, _>(idx) {
+        return Value::Number(n.into());
+    }
+    if let Ok(d) = row.try_get::<BigDecimal, _>(idx) {
+        return decode_numeric_text(&d.to_string());
     }
     Value::Null
 }
@@ -157,6 +190,10 @@ pub fn decode_pg_cell(row: &PgRow, idx: usize) -> Value {
             .try_get::<i64, _>(idx)
             .map(|n| Value::Number(n.into()))
             .unwrap_or_else(|_| decode_fallback(&raw)),
+        "OID" => row
+            .try_get::<sqlx::postgres::types::Oid, _>(idx)
+            .map(|n| Value::Number(u64::from(n.0).into()))
+            .unwrap_or_else(|_| decode_fallback(&raw)),
         "FLOAT4" => row
             .try_get::<f32, _>(idx)
             .map(|n| decode_float(f64::from(n)))
@@ -165,7 +202,10 @@ pub fn decode_pg_cell(row: &PgRow, idx: usize) -> Value {
             .try_get::<f64, _>(idx)
             .map(decode_float)
             .unwrap_or_else(|_| decode_fallback(&raw)),
-        "NUMERIC" => decode_numeric_raw(&raw),
+        "NUMERIC" => row
+            .try_get::<BigDecimal, _>(idx)
+            .map(|d| decode_numeric_text(&d.to_string()))
+            .unwrap_or_else(|_| decode_numeric_raw(&raw)),
         "UUID" => row
             .try_get::<Uuid, _>(idx)
             .map(|u| decode_uuid(&u))
