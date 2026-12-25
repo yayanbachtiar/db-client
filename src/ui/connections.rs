@@ -26,7 +26,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if link_button(ui, "‹ Kembali").clicked() {
+                if app.is_live_connection && link_button(ui, "‹ Kembali").clicked() {
                     app.set_screen(Screen::DataGrid);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -138,9 +138,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 if let Some(c) = edit_conn {
                     app.load_connection_to_form(&c);
                 } else if let Some(id) = delete_conn_id {
-                    app.delete_saved_connection(&id);
+                    app.pending_delete_conn = Some((id, conn.name.clone()));
                 } else if !app.conn_busy && card_resp.clicked() {
-                    app.start_connect_saved(conn, ctx.clone());
+                    app.request_connect_saved(conn, ctx.clone());
                 }
                 ui.add_space(8.0);
             }
@@ -432,6 +432,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             ui.add_enabled_ui(!app.conn_busy, |ui| {
                                 if secondary_button(ui, "Tes koneksi").clicked() {
                                     app.start_test_connection(ctx.clone());
+                                }
+                                if app.editing_conn_id.is_some()
+                                    && secondary_button(ui, "Batal Edit").clicked()
+                                {
+                                    app.cancel_edit_connection();
                                 }
                             });
                         });

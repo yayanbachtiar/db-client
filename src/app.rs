@@ -189,6 +189,41 @@ impl ConnectionForm {
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum PendingConnAction {
+    Disconnect,
+    ConnectSaved(ConnectionConfig),
+}
+
+#[derive(Clone, Debug)]
+pub struct ConnectionSession {
+    pub sql_tabs: Vec<SqlTab>,
+    pub active_sql_tab_id: u64,
+    pub next_sql_tab_id: u64,
+    pub filters_by_table: HashMap<String, Vec<FilterChip>>,
+}
+
+impl Default for ConnectionSession {
+    fn default() -> Self {
+        Self {
+            sql_tabs: vec![SqlTab {
+                id: 1,
+                title: "Query 1".into(),
+                sql: String::new(),
+                columns: Vec::new(),
+                rows: Vec::new(),
+                exec_ms: 0,
+                running: false,
+                error: None,
+                is_live: false,
+            }],
+            active_sql_tab_id: 1,
+            next_sql_tab_id: 2,
+            filters_by_table: HashMap::new(),
+        }
+    }
+}
+
 pub struct DbClientApp {
     pub screen: Screen,
     pub grid_view_mode: GridViewMode,
@@ -224,6 +259,7 @@ pub struct DbClientApp {
     pub sort_desc: bool,
     pub page: usize,
     pub page_size: usize,
+    pub page_has_more: bool,
     pub hidden_columns: HashSet<String>,
     pub show_col_picker: bool,
     pub show_shortcuts_modal: bool,
@@ -257,6 +293,9 @@ pub struct DbClientApp {
     pub saved_queries: Vec<(String, String)>, // (name, sql)
     pub save_query_name: String,
     pub pending_dangerous_sql: Option<(String, String)>, // (sql, reason)
+    pub pending_delete_conn: Option<(String, String)>,   // (id, name)
+    pub pending_conn_action: Option<PendingConnAction>,
+    pub sessions_by_conn: HashMap<String, ConnectionSession>,
 
     // Connections screen state
     pub conn_form: ConnectionForm,
@@ -279,12 +318,9 @@ impl DbClientApp {
         let (event_tx, event_rx) = mpsc::channel();
 
         let saved = store::load_connections().unwrap_or_default();
-        let start_screen = if saved.is_empty() {
-            Screen::Connections
-        } else {
-            Screen::DataGrid
-        };
-        let active_connection_id = saved.first().map(|c| c.id.clone()).unwrap_or_default();
+        // Always launch on Connections so DataGrid and SQL Editor stay scoped inside an active connection.
+        let start_screen = Screen::Connections;
+        let active_connection_id = String::new();
 
         Self {
             screen: start_screen,
@@ -320,6 +356,7 @@ impl DbClientApp {
             sort_desc: false,
             page: 1,
             page_size: 50,
+            page_has_more: false,
             hidden_columns: HashSet::new(),
             show_col_picker: false,
             show_shortcuts_modal: false,
@@ -363,6 +400,9 @@ impl DbClientApp {
             saved_queries: store::load_saved_queries().unwrap_or_default(),
             save_query_name: String::new(),
             pending_dangerous_sql: None,
+            pending_delete_conn: None,
+            pending_conn_action: None,
+            sessions_by_conn: HashMap::new(),
             conn_form: ConnectionForm::default(),
             conn_url_input: String::new(),
             editing_conn_id: None,
@@ -375,17 +415,117 @@ impl DbClientApp {
     }
 
     pub fn active_connection(&self) -> Option<&ConnectionConfig> {
+        if !self.is_live_connection || self.active_connection_id.is_empty() {
+            return None;
+        }
         self.connections
             .iter()
             .find(|c| c.id == self.active_connection_id)
-            .or_else(|| self.connections.first())
     }
 
     pub fn set_screen(&mut self, next: Screen) {
+        if !self.is_live_connection && matches!(next, Screen::SqlEditor | Screen::DataGrid) {
+            self.screen = Screen::Connections;
+            self.screen_changed_at = Instant::now();
+            self.show_toast("Hubungkan ke database terlebih dahulu", true);
+            return;
+        }
         if self.screen != next {
             self.screen = next;
             self.screen_changed_at = Instant::now();
         }
+    }
+
+    pub fn total_pending_all(&self) -> usize {
+        self.pending_edits.len() + self.pending_deletes.len() + self.pending_inserts.len()
+    }
+
+    fn save_current_session(&mut self) {
+        if self.active_connection_id.is_empty() {
+            return;
+        }
+        self.sessions_by_conn.insert(
+            self.active_connection_id.clone(),
+            ConnectionSession {
+                sql_tabs: self.sql_tabs.clone(),
+                active_sql_tab_id: self.active_sql_tab_id,
+                next_sql_tab_id: self.next_sql_tab_id,
+                filters_by_table: self.filters_by_table.clone(),
+            },
+        );
+    }
+
+    fn load_session_for(&mut self, conn_id: &str) {
+        let session = self
+            .sessions_by_conn
+            .get(conn_id)
+            .cloned()
+            .unwrap_or_default();
+        self.sql_tabs = session.sql_tabs;
+        self.active_sql_tab_id = session.active_sql_tab_id;
+        self.next_sql_tab_id = session.next_sql_tab_id;
+        self.filters_by_table = session.filters_by_table;
+    }
+
+    pub fn request_disconnect(&mut self) {
+        if !self.is_live_connection {
+            return;
+        }
+        if self.total_pending_all() > 0 {
+            self.pending_conn_action = Some(PendingConnAction::Disconnect);
+        } else {
+            self.disconnect();
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.save_current_session();
+        self.active_driver = None;
+        self.is_live_connection = false;
+        self.active_connection_id.clear();
+        self.tables.clear();
+        self.tables_loading = false;
+        self.tables_error = None;
+        self.open_tabs.clear();
+        self.active_schema.clear();
+        self.active_table.clear();
+        self.live_columns.clear();
+        self.live_rows.clear();
+        self.page = 1;
+        self.page_has_more = false;
+        self.page_loading = false;
+        self.page_error = None;
+        self.pending_edits.clear();
+        self.pending_deletes.clear();
+        self.pending_inserts.clear();
+        self.adding_row = false;
+        self.show_diff_drawer = false;
+        self.editing_cell = None;
+        self.selected_row_pk = None;
+        self.inspected_cell = None;
+        self.show_inspector = false;
+        self.status_message = None;
+        self.pending_conn_action = None;
+        self.screen = Screen::Connections;
+        self.screen_changed_at = Instant::now();
+        self.show_toast("Koneksi diputus", false);
+    }
+
+    pub fn request_connect_saved(&mut self, config: ConnectionConfig, ctx: Context) {
+        if self.is_live_connection
+            && self.active_connection_id != config.id
+            && self.total_pending_all() > 0
+        {
+            self.pending_conn_action = Some(PendingConnAction::ConnectSaved(config));
+            return;
+        }
+        self.start_connect_saved(config, ctx);
+    }
+
+    pub fn cancel_edit_connection(&mut self) {
+        self.editing_conn_id = None;
+        self.conn_form = ConnectionForm::default();
+        self.conn_feedback = None;
     }
 
     pub fn show_toast(&mut self, message: impl Into<String>, is_error: bool) {
@@ -491,17 +631,19 @@ impl DbClientApp {
     }
 
     pub fn delete_saved_connection(&mut self, id: &str) {
+        let was_active = self.is_live_connection && self.active_connection_id == id;
         self.connections.retain(|c| c.id != id);
         let _ = store::save_connections(&self.connections);
+        let _ = keychain::delete_password(id);
+        self.sessions_by_conn.remove(id);
         if self.editing_conn_id.as_deref() == Some(id) {
             self.editing_conn_id = None;
+            self.conn_form = ConnectionForm::default();
         }
-        if self.active_connection_id == id {
-            self.active_connection_id = self
-                .connections
-                .first()
-                .map(|c| c.id.clone())
-                .unwrap_or_default();
+        if was_active {
+            self.disconnect();
+        } else if self.active_connection_id == id {
+            self.active_connection_id.clear();
         }
         self.show_toast("Koneksi tersimpan dihapus", false);
     }
@@ -576,7 +718,8 @@ impl DbClientApp {
             } else {
                 SortDirection::Asc
             },
-            limit: self.page_size as i64,
+            // Request 1 extra row to determine accurately whether a next page exists.
+            limit: (self.page_size + 1) as i64,
             offset: ((self.page.saturating_sub(1)) * self.page_size) as i64,
         };
         self.page_loading = true;
@@ -610,7 +753,11 @@ impl DbClientApp {
                     result: Ok(driver),
                 } => {
                     self.conn_busy = false;
-                    self.active_connection_id = config.id;
+                    if self.is_live_connection && !self.active_connection_id.is_empty() {
+                        self.save_current_session();
+                    }
+                    self.active_connection_id = config.id.clone();
+                    self.load_session_for(&config.id);
                     let driver_clone = driver.clone();
                     self.active_driver = Some(driver);
                     self.is_live_connection = true;
@@ -663,11 +810,18 @@ impl DbClientApp {
                     self.page_error = None;
                     self.page_exec_ms = result.execution_ms;
                     self.live_columns = result.columns;
-                    self.live_rows = result
+                    let mut rows: Vec<Vec<String>> = result
                         .rows
                         .into_iter()
                         .map(|row| row.into_iter().map(json_value_to_display).collect())
                         .collect();
+                    if rows.len() > self.page_size {
+                        rows.truncate(self.page_size);
+                        self.page_has_more = true;
+                    } else {
+                        self.page_has_more = false;
+                    }
+                    self.live_rows = rows;
                     self.page_loaded_at = Some(Instant::now());
                 }
                 AsyncEvent::PageLoaded(Err(err)) => {
@@ -770,6 +924,38 @@ impl DbClientApp {
                 }
             }
         }
+    }
+
+    pub fn close_other_table_tabs(&mut self, keep: &str) {
+        self.open_tabs.retain(|t| t == keep);
+        if self.active_table != keep && self.open_tabs.iter().any(|t| t == keep) {
+            self.select_table(keep);
+        }
+    }
+
+    pub fn close_right_table_tabs(&mut self, table: &str) {
+        if let Some(pos) = self.open_tabs.iter().position(|t| t == table) {
+            self.open_tabs.truncate(pos + 1);
+            if !self.open_tabs.iter().any(|t| t == &self.active_table) {
+                self.select_table(table);
+            }
+        }
+    }
+
+    pub fn close_left_table_tabs(&mut self, table: &str) {
+        if let Some(pos) = self.open_tabs.iter().position(|t| t == table) {
+            self.open_tabs.drain(0..pos);
+            if !self.open_tabs.iter().any(|t| t == &self.active_table) {
+                self.select_table(table);
+            }
+        }
+    }
+
+    pub fn close_all_table_tabs(&mut self) {
+        self.open_tabs.clear();
+        self.active_table.clear();
+        self.live_columns.clear();
+        self.live_rows.clear();
     }
 
     pub fn save_current_query(&mut self) {
@@ -1194,6 +1380,31 @@ impl DbClientApp {
         }
     }
 
+    pub fn close_other_sql_tabs(&mut self, keep_id: u64) {
+        self.sql_tabs.retain(|t| t.id == keep_id);
+        if !self.sql_tabs.is_empty() {
+            self.active_sql_tab_id = keep_id;
+        }
+    }
+
+    pub fn close_right_sql_tabs(&mut self, id: u64) {
+        if let Some(pos) = self.sql_tabs.iter().position(|t| t.id == id) {
+            self.sql_tabs.truncate(pos + 1);
+            if !self.sql_tabs.iter().any(|t| t.id == self.active_sql_tab_id) {
+                self.active_sql_tab_id = id;
+            }
+        }
+    }
+
+    pub fn close_left_sql_tabs(&mut self, id: u64) {
+        if let Some(pos) = self.sql_tabs.iter().position(|t| t.id == id) {
+            self.sql_tabs.drain(0..pos);
+            if !self.sql_tabs.iter().any(|t| t.id == self.active_sql_tab_id) {
+                self.active_sql_tab_id = id;
+            }
+        }
+    }
+
     pub fn run_sql_editor(&mut self, ctx: &Context) {
         let sql_raw = self.active_sql_tab().sql.clone();
         self.run_sql_text(ctx, sql_raw);
@@ -1268,8 +1479,10 @@ impl DbClientApp {
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
         }) {
-            self.set_screen(Screen::DataGrid);
-            self.focus_table_search = true;
+            if self.is_live_connection {
+                self.set_screen(Screen::DataGrid);
+                self.focus_table_search = true;
+            }
         }
     }
 }
@@ -1427,6 +1640,59 @@ impl App for DbClientApp {
             self.pending_dangerous_sql = None;
             if confirmed {
                 self.execute_sql_confirmed(&ctx, sql);
+            }
+        }
+
+        // Delete saved connection confirmation modal
+        if let Some((conn_id, conn_name)) = self.pending_delete_conn.clone()
+            && let Some(confirmed) = ui::fx::show_confirm_modal(
+                &ctx,
+                "delete_conn_modal",
+                "Hapus Koneksi Tersimpan",
+                &format!("Yakin ingin menghapus koneksi '{conn_name}' beserta password di Keychain?"),
+                "Hapus",
+                true,
+            )
+        {
+            self.pending_delete_conn = None;
+            if confirmed {
+                self.delete_saved_connection(&conn_id);
+            }
+        }
+
+        // Uncommitted staging changes confirmation modal before disconnect/switch
+        if let Some(action) = self.pending_conn_action.clone() {
+            let count = self.total_pending_all();
+            let title = match &action {
+                PendingConnAction::Disconnect => "Putus Koneksi?",
+                PendingConnAction::ConnectSaved(_) => "Pindah Koneksi?",
+            };
+            let confirm_lbl = match &action {
+                PendingConnAction::Disconnect => "Putus & Buang",
+                PendingConnAction::ConnectSaved(_) => "Pindah & Buang",
+            };
+            if let Some(confirmed) = ui::fx::show_confirm_modal(
+                &ctx,
+                "pending_changes_nav_modal",
+                title,
+                &format!(
+                    "Ada {count} perubahan staging yang belum di-commit. Jika dilanjutkan, perubahan tersebut akan dibuang."
+                ),
+                confirm_lbl,
+                true,
+            ) {
+                self.pending_conn_action = None;
+                if confirmed {
+                    match action {
+                        PendingConnAction::Disconnect => self.disconnect(),
+                        PendingConnAction::ConnectSaved(cfg) => {
+                            self.pending_edits.clear();
+                            self.pending_deletes.clear();
+                            self.pending_inserts.clear();
+                            self.start_connect_saved(cfg, ctx.clone());
+                        }
+                    }
+                }
             }
         }
 

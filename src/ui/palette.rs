@@ -19,6 +19,7 @@ enum PaletteAction {
     ToggleInspector,
     ToggleStructureView,
     ToggleShortcuts,
+    Disconnect,
 }
 
 struct PaletteItem {
@@ -46,28 +47,36 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
     }
 
     let mut items = Vec::new();
-    // Quick screen & editor actions
+    // Quick screen & editor actions (connection-scoped when offline)
+    if app.is_live_connection {
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Buka Data Grid".into(),
+            hint: "Screen".into(),
+            action: PaletteAction::SwitchScreen(Screen::DataGrid),
+        });
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Buka SQL Editor".into(),
+            hint: "Cmd+E".into(),
+            action: PaletteAction::SwitchScreen(Screen::SqlEditor),
+        });
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Tab Query SQL baru".into(),
+            hint: "SQL".into(),
+            action: PaletteAction::NewSqlTab,
+        });
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Putus koneksi aktif".into(),
+            hint: "Disconnect".into(),
+            action: PaletteAction::Disconnect,
+        });
+    }
     items.push(PaletteItem {
         category: "Aksi",
-        label: "Buka Data Grid".into(),
-        hint: "Screen".into(),
-        action: PaletteAction::SwitchScreen(Screen::DataGrid),
-    });
-    items.push(PaletteItem {
-        category: "Aksi",
-        label: "Buka SQL Editor".into(),
-        hint: "Cmd+E".into(),
-        action: PaletteAction::SwitchScreen(Screen::SqlEditor),
-    });
-    items.push(PaletteItem {
-        category: "Aksi",
-        label: "Tab Query SQL baru".into(),
-        hint: "SQL".into(),
-        action: PaletteAction::NewSqlTab,
-    });
-    items.push(PaletteItem {
-        category: "Aksi",
-        label: "Koneksi baru".into(),
+        label: "Kelola / Koneksi baru".into(),
         hint: "Cmd+N".into(),
         action: PaletteAction::SwitchScreen(Screen::Connections),
     });
@@ -77,18 +86,20 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         hint: "Theme".into(),
         action: PaletteAction::ToggleTheme,
     });
-    items.push(PaletteItem {
-        category: "Aksi",
-        label: "Toggle Cell Inspector".into(),
-        hint: "Panel".into(),
-        action: PaletteAction::ToggleInspector,
-    });
-    items.push(PaletteItem {
-        category: "Aksi",
-        label: "Toggle tampilan Data / Structure".into(),
-        hint: "Schema".into(),
-        action: PaletteAction::ToggleStructureView,
-    });
+    if app.is_live_connection {
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Toggle Cell Inspector".into(),
+            hint: "Panel".into(),
+            action: PaletteAction::ToggleInspector,
+        });
+        items.push(PaletteItem {
+            category: "Aksi",
+            label: "Toggle tampilan Data / Structure".into(),
+            hint: "Schema".into(),
+            action: PaletteAction::ToggleStructureView,
+        });
+    }
     items.push(PaletteItem {
         category: "Bantuan",
         label: "Shortcut Keyboard".into(),
@@ -396,8 +407,11 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
             }
             PaletteAction::ConnectSaved(id) => {
                 if let Some(cfg) = app.connections.iter().find(|c| c.id == *id).cloned() {
-                    app.start_connect_saved(cfg, ctx.clone());
+                    app.request_connect_saved(cfg, ctx.clone());
                 }
+            }
+            PaletteAction::Disconnect => {
+                app.request_disconnect();
             }
             PaletteAction::RefreshActiveTable => {
                 app.pending_page_reload = true;

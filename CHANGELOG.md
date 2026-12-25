@@ -1,0 +1,32 @@
+# Changelog
+
+All notable changes to **DB Client** are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-25
+
+### Added
+- Native desktop client built with Rust, `egui` 0.38, `eframe`, `tokio`, and `sqlx` 0.9.
+- **PostgreSQL & MySQL** driver support with TLS (`rustls-ring-native-roots`).
+- **Connection Manager** with URL import (`postgres://` / `mysql://`), connection testing with server version & latency, edit/cancel-edit flow, delete confirmation modal, and environment badges (`local`, `staging`, `production (read-only)`).
+- **OS Keychain integration** via `keyring-core` (macOS Keychain, Linux Secret Service, Windows Credential Manager); deleting a saved connection also removes its stored credential.
+- **Connection-scoped workspace:** app launches on Connections, `DataGrid` and `SQL Editor` require an active live connection, and `Disconnect` + uncommitted-change confirmation modals protect staged edits.
+- **Per-connection session isolation:** SQL tabs and table filters are preserved separately per connection.
+- **Data Grid** with virtualized table rendering, server-side filters and sorting, accurate `LIMIT page_size + 1` pagination (`25 / 50 / 100`), in-page quick search, column visibility picker, table tabs with close button, and empty state CTA when no tables are open.
+- **Staging & Atomic Commit workflow:** inline cell editing, insert row, duplicate row, delete row, expandable Diff drawer, and single-transaction commit (`Cmd+S`).
+- **Structure View** with column metadata (`PK`, type, numeric flag) and `CREATE TABLE` DDL copy.
+- **Cell Inspector panel** with pretty-printed JSON viewer, multi-line editor, column quick stats (`min`, `max`, `avg`, `sum`, `null`), and copy `UPDATE` / `DELETE` SQL actions.
+- **Export utilities:** copy grid or query results as CSV, JSON, or SQL `INSERT` statements.
+- **Multi-tab SQL Editor** with syntax highlighting, SQL formatter, tab duplication, quick dialect-aware snippets, persistent query history (max 25), and persistent saved query bookmarks.
+- **Destructive SQL safety guard:** strips `--` and `/* ... */` comments and checks each semicolon-separated statement for `DROP`, `TRUNCATE`, and `DELETE` / `UPDATE` without `WHERE`.
+- **Command Palette (`Cmd+K`)** with connection-aware actions and **Shortcuts Cheat-Sheet (`Cmd+/`)**.
+- **Themes:** Neo-Brutalism and Clean Light mode toggle with micro-animations and floating toast notifications.
+- **macOS packaging script** (`scripts/package-macos.sh`) generating `AppIcon.icns`, `Info.plist`, and an ad-hoc signed `DB Client.app`.
+
+### Fixed
+- Removed misleading fallback to the first saved connection when disconnected.
+- Prevented opening SQL Editor outside an active database connection.
+- Fixed pagination next-page detection when row count exactly equals page size.
+- Fixed destructive SQL guard bypass when queries begin with SQL comments.

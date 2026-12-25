@@ -103,6 +103,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     if secondary_button(ui, &shortcut_label("K")).clicked() {
                         app.toggle_palette();
                     }
+                    if link_button(ui, "Putus").clicked() {
+                        app.request_disconnect();
+                    }
                     if link_button(ui, &format!("Koneksi  {}", shortcut_label("N"))).clicked() {
                         app.set_screen(Screen::Connections);
                     }
@@ -286,7 +289,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     let active_cols = app.active_columns();
     let display_rows = app.patched_live_rows();
     let page_size = app.page_size;
-    let has_more = display_rows.len() == page_size;
+    let has_more = app.page_has_more;
     let total_pages = if has_more { app.page + 1 } else { app.page.max(1) };
     if app.page > total_pages {
         app.page = total_pages;
@@ -304,22 +307,93 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     let shown_count = visible_rows.len();
 
     egui::Panel::bottom("grid_footer")
-        .exact_size(34.0)
+        .exact_size(38.0)
         .frame(
             egui::Frame::NONE
-                .fill(p.bg)
+                .fill(p.panel)
                 .stroke(Stroke::new(bw, p.border))
-                .inner_margin(Margin::symmetric(14, 0)),
+                .inner_margin(Margin::symmetric(12, 0)),
         )
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
+                // Left: TablePlus-style Data | Structure segmented toggle + row CRUD + count
+                if is_live && !active_cols.is_empty() {
+                    let seg_frame = egui::Frame::NONE
+                        .fill(p.bg)
+                        .stroke(Stroke::new(if neo { 2.0 } else { 1.0 }, p.border))
+                        .corner_radius(CornerRadius::same(if neo { 2 } else { 6 }))
+                        .inner_margin(Margin::symmetric(2, 2));
+                    seg_frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (mode, lbl) in [
+                                (GridViewMode::Data, "Data"),
+                                (GridViewMode::Structure, "Structure"),
+                            ] {
+                                let selected = app.grid_view_mode == mode;
+                                let btn = egui::Button::new(
+                                    RichText::new(lbl)
+                                        .font(if selected {
+                                            font_sans_semibold(11.5)
+                                        } else {
+                                            font_sans_medium(11.5)
+                                        })
+                                        .color(if selected { p.on_accent } else { p.secondary }),
+                                )
+                                .fill(if selected {
+                                    p.accent
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(if neo { 1 } else { 4 }))
+                                .min_size(Vec2::new(0.0, 22.0));
+                                if ui
+                                    .add(btn)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    app.grid_view_mode = mode;
+                                }
+                            }
+                        });
+                    });
+
+                    if app.can_edit_active_table() {
+                        ui.add_space(6.0);
+                        let add_btn = egui::Button::new(
+                            RichText::new("+ Row")
+                                .font(font_sans_medium(11.5))
+                                .color(p.text),
+                        )
+                        .fill(p.bg)
+                        .stroke(Stroke::new(if neo { 1.8 } else { 1.0 }, p.border))
+                        .corner_radius(CornerRadius::same(if neo { 2 } else { 5 }))
+                        .min_size(Vec2::new(0.0, 24.0));
+                        if ui
+                            .add(add_btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            app.start_add_row();
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    let sep_h = 16.0;
+                    let (sr, _) = ui.allocate_exact_size(Vec2::new(1.0, sep_h), Sense::hover());
+                    ui.painter()
+                        .vline(sr.center().x, sr.y_range(), Stroke::new(1.0, p.border));
+                    ui.add_space(8.0);
+                }
+
                 let range_label = if !is_live {
                     "Tidak terhubung".to_string()
                 } else if shown_count == 0 {
-                    "Baris 0".to_string()
+                    "0 baris".to_string()
                 } else {
                     format!(
-                        "Baris {}–{} ({} ms)",
+                        "{}–{} baris · {} ms",
                         start_idx + 1,
                         start_idx + shown_count,
                         app.page_exec_ms
@@ -327,62 +401,75 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 };
                 ui.label(
                     RichText::new(range_label)
-                        .font(font_sans_medium(12.0))
+                        .font(font_mono(11.5))
                         .color(p.secondary),
                 );
 
+                // Right: clean ascending page-size selector + boxed prev/next pagination
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if ui
-                        .add_enabled(
-                            app.page < total_pages && !app.page_loading,
-                            egui::Label::new(
-                                RichText::new("›")
-                                    .font(font_sans_semibold(15.0))
-                                    .color(p.secondary),
-                            )
-                            .sense(Sense::click()),
+
+                    let nav_btn = |ui: &mut Ui, glyph: &str, enabled: bool| -> bool {
+                        let btn = egui::Button::new(
+                            RichText::new(glyph)
+                                .font(font_sans_semibold(13.0))
+                                .color(if enabled { p.text } else { p.muted }),
                         )
-                        .clicked()
-                    {
+                        .fill(if enabled { p.bg } else { Color32::TRANSPARENT })
+                        .stroke(Stroke::new(
+                            if neo { 1.8 } else { 1.0 },
+                            if enabled { p.border } else { p.border_subtle },
+                        ))
+                        .corner_radius(CornerRadius::same(if neo { 2 } else { 5 }))
+                        .min_size(Vec2::new(26.0, 24.0));
+                        ui.add_enabled(enabled, btn)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .clicked()
+                    };
+
+                    if nav_btn(ui, "›", app.page < total_pages && !app.page_loading) {
                         app.page += 1;
                         if is_live {
                             app.pending_page_reload = true;
                         }
                     }
-                    ui.label(
-                        RichText::new(format!("Halaman {}", app.page))
-                            .font(font_sans_medium(12.0))
-                            .color(p.secondary),
-                    );
-                    ui.add_space(10.0);
-                    for sz in [100usize, 50, 25] {
-                        let lbl = if app.page_size == sz {
-                            format!("[{sz}]")
-                        } else {
-                            sz.to_string()
-                        };
-                        if link_button(ui, &lbl).clicked() && app.page_size != sz {
-                            app.page_size = sz;
-                            app.page = 1;
-                            if is_live {
-                                app.pending_page_reload = true;
-                            }
+
+                    egui::Frame::NONE
+                        .inner_margin(Margin::symmetric(6, 0))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Hal {}", app.page))
+                                    .font(font_mono_medium(11.5))
+                                    .color(p.text),
+                            );
+                        });
+
+                    if nav_btn(ui, "‹", app.page > 1 && !app.page_loading) {
+                        app.page -= 1;
+                        if is_live {
+                            app.pending_page_reload = true;
                         }
                     }
-                    if ui
-                        .add_enabled(
-                            app.page > 1 && !app.page_loading,
-                            egui::Label::new(
-                                RichText::new("‹")
-                                    .font(font_sans_semibold(15.0))
-                                    .color(p.secondary),
-                            )
-                            .sense(Sense::click()),
-                        )
-                        .clicked()
-                    {
-                        app.page -= 1;
+
+                    ui.add_space(6.0);
+                    let (sr, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+                    ui.painter()
+                        .vline(sr.center().x, sr.y_range(), Stroke::new(1.0, p.border));
+                    ui.add_space(6.0);
+
+                    // Rows-per-page dropdown (clean ascending options)
+                    let mut next_sz = app.page_size;
+                    egui::ComboBox::from_id_salt("footer_page_size")
+                        .selected_text(format!("{} / hal", app.page_size))
+                        .width(76.0)
+                        .show_ui(ui, |ui| {
+                            for sz in [25usize, 50, 100] {
+                                ui.selectable_value(&mut next_sz, sz, format!("{sz} baris"));
+                            }
+                        });
+                    if next_sz != app.page_size {
+                        app.page_size = next_sz;
+                        app.page = 1;
                         if is_live {
                             app.pending_page_reload = true;
                         }
@@ -662,107 +749,195 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.fill(p.bg))
         .show(ui, |ui| {
-            // Table tabs strip (full-width bottom hairline + sliding indicator)
+            // Table tabs strip (dynamic width, underscore -> space, scrollable, crisp dividers)
             let tabs_w = ui.available_width();
             let mut active_tab_span: Option<(f32, f32)> = None;
             egui::Frame::NONE
                 .fill(p.bg)
-                .inner_margin(Margin::symmetric(8, 0))
+                .inner_margin(Margin::symmetric(0, 0))
                 .show(ui, |ui| {
-                    ui.set_min_width(tabs_w - 16.0);
-                    let row_rect = ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        let tabs = app.open_tabs.clone();
-                        for tab in tabs {
-                            let active = tab == app.active_table;
-                            let dirty = app.is_table_dirty(&tab);
-                            let (rect, resp) =
-                                ui.allocate_exact_size(Vec2::new(116.0, 38.0), Sense::click());
-                            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let hover_t = fx::anim_bool(
-                                ui.ctx(),
-                                resp.id.with("tab_hover"),
-                                resp.hovered() && !active,
-                                0.14,
-                            );
-                            if hover_t > 0.01 {
-                                ui.painter().rect_filled(
-                                    rect.shrink2(Vec2::new(4.0, 6.0)),
-                                    CornerRadius::same(5),
-                                    Color32::from_rgba_unmultiplied(
-                                        0xec,
-                                        0xf0,
-                                        0xf6,
-                                        (215.0 * hover_t) as u8,
-                                    ),
-                                );
-                            }
-                            let fg = if active {
-                                p.text
-                            } else {
-                                fx::lerp_color(p.secondary, p.text, hover_t * 0.7)
-                            };
-                            let font = if active {
-                                font_mono_medium(12.5)
-                            } else {
-                                font_mono(12.5)
-                            };
-                            let center_x = if dirty {
-                                rect.center().x - 5.0
-                            } else {
-                                rect.center().x
-                            };
-                            ui.painter().text(
-                                egui::pos2(center_x, rect.center().y),
-                                egui::Align2::CENTER_CENTER,
-                                &tab,
-                                font,
-                                fg,
-                            );
-                            if dirty {
-                                ui.painter().circle_filled(
-                                    egui::pos2(rect.right() - 28.0, rect.center().y),
-                                    3.2,
-                                    Color32::from_rgb(0xd9, 0x77, 0x06),
-                                );
-                            }
-                            let close_rect = egui::Rect::from_center_size(
-                                egui::pos2(rect.right() - 12.0, rect.center().y),
-                                Vec2::splat(16.0),
-                            );
-                            let close_resp = ui.interact(
-                                close_rect,
-                                Id::unique(("close_grid_tab", &tab)),
-                                Sense::click(),
-                            );
-                            ui.painter().text(
-                                close_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "×",
-                                font_sans_medium(13.0),
-                                if close_resp.hovered() {
-                                    p.text
-                                } else {
-                                    p.muted
-                                },
-                            );
-                            if active {
-                                active_tab_span = Some((rect.left(), rect.right()));
-                            }
-                            if close_resp.clicked() {
-                                app.close_table_tab(&tab);
-                            } else if resp.clicked() {
-                                app.select_table(&tab);
-                            }
-                        }
-                    });
-                    let y = row_rect.response.rect.bottom();
-                    ui.painter().hline(
-                        0.0..=(row_rect.response.rect.left() + tabs_w),
-                        y,
-                        Stroke::new(1.0, p.border),
+                    let strip_rect = egui::Rect::from_min_size(
+                        ui.cursor().left_top(),
+                        Vec2::new(tabs_w, 38.0),
                     );
-                    if let Some((tl, tr)) = active_tab_span {
+                    egui::ScrollArea::horizontal()
+                        .id_salt("table_tabs_scroll")
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.set_min_height(38.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                let tabs = app.open_tabs.clone();
+                                let total_tabs = tabs.len();
+                                for (tab_idx, tab) in tabs.into_iter().enumerate() {
+                                    let active = tab == app.active_table;
+                                    let dirty = app.is_table_dirty(&tab);
+                                    let display_label = tab.replace('_', " ");
+                                    let font = if active {
+                                        font_sans_semibold(12.5)
+                                    } else {
+                                        font_sans_medium(12.5)
+                                    };
+                                    let galley = ui.painter().layout_no_wrap(
+                                        display_label.clone(),
+                                        font.clone(),
+                                        p.text,
+                                    );
+                                    let text_w = galley.size().x.clamp(48.0, 220.0);
+                                    let dirty_w = if dirty { 12.0 } else { 0.0 };
+                                    let tab_w = (14.0 + text_w + dirty_w + 26.0).ceil();
+
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        Vec2::new(tab_w, 38.0),
+                                        Sense::click(),
+                                    );
+                                    let resp = resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(&tab);
+                                    let hover_t = fx::anim_bool(
+                                        ui.ctx(),
+                                        resp.id.with("tab_hover"),
+                                        resp.hovered() && !active,
+                                        0.14,
+                                    );
+                                    if active {
+                                        ui.painter().rect_filled(rect, CornerRadius::ZERO, p.panel);
+                                    } else if hover_t > 0.01 {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            CornerRadius::ZERO,
+                                            Color32::from_rgba_unmultiplied(
+                                                0xec,
+                                                0xf0,
+                                                0xf6,
+                                                (150.0 * hover_t) as u8,
+                                            ),
+                                        );
+                                    }
+
+                                    // Vertical separator between tabs
+                                    ui.painter().vline(
+                                        rect.right(),
+                                        (rect.top() + 8.0)..=(rect.bottom() - 8.0),
+                                        Stroke::new(1.0, p.border_subtle),
+                                    );
+
+                                    let fg = if active {
+                                        p.text
+                                    } else {
+                                        fx::lerp_color(p.secondary, p.text, hover_t * 0.7)
+                                    };
+                                    let text_clip = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 12.0, rect.top()),
+                                        egui::pos2(rect.right() - 26.0 - dirty_w, rect.bottom()),
+                                    );
+                                    let painter = ui.painter().with_clip_rect(text_clip);
+                                    painter.text(
+                                        egui::pos2(text_clip.left(), rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        &display_label,
+                                        font,
+                                        fg,
+                                    );
+
+                                    if dirty {
+                                        ui.painter().circle_filled(
+                                            egui::pos2(rect.right() - 29.0, rect.center().y),
+                                            3.2,
+                                            Color32::from_rgb(0xd9, 0x77, 0x06),
+                                        );
+                                    }
+                                    let close_rect = egui::Rect::from_center_size(
+                                        egui::pos2(rect.right() - 13.0, rect.center().y),
+                                        Vec2::splat(16.0),
+                                    );
+                                    let close_resp = ui.interact(
+                                        close_rect,
+                                        Id::unique(("close_grid_tab", &tab)),
+                                        Sense::click(),
+                                    );
+                                    ui.painter().text(
+                                        close_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "×",
+                                        font_sans_medium(13.0),
+                                        if close_resp.hovered() {
+                                            p.text
+                                        } else {
+                                            p.muted
+                                        },
+                                    );
+                                    if active {
+                                        active_tab_span = Some((
+                                            rect.left().max(strip_rect.left()),
+                                            rect.right().min(strip_rect.right()),
+                                        ));
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Close Tab").clicked() {
+                                            app.close_table_tab(&tab);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                total_tabs > 1,
+                                                egui::Button::new("Close Others"),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.close_other_table_tabs(&tab);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tab_idx + 1 < total_tabs,
+                                                egui::Button::new("Close to the Right"),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.close_right_table_tabs(&tab);
+                                            ui.close();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tab_idx > 0,
+                                                egui::Button::new("Close to the Left"),
+                                            )
+                                            .clicked()
+                                        {
+                                            app.close_left_table_tabs(&tab);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        if ui.button("Close All Tabs").clicked() {
+                                            app.close_all_table_tabs();
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy Table Name").clicked() {
+                                            ctx.copy_text(tab.clone());
+                                            app.show_toast(format!("Disalin: {tab}"), false);
+                                            ui.close();
+                                        }
+                                    });
+                                    if close_resp.clicked() {
+                                        app.close_table_tab(&tab);
+                                    } else if resp.clicked() {
+                                        app.select_table(&tab);
+                                    }
+                                }
+                            });
+                        });
+                    let y = strip_rect.bottom();
+                    ui.painter().hline(
+                        strip_rect.left()..=strip_rect.right(),
+                        y,
+                        Stroke::new(if neo { 2.0 } else { 1.0 }, p.border),
+                    );
+                    if let Some((tl, tr)) = active_tab_span
+                        && tr > tl
+                    {
                         fx::sliding_tab_underline(
                             ui,
                             Id::unique("grid_tab_underline"),
@@ -774,76 +949,27 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     }
                 });
 
-            // Filter chips bar
+            // Clean TablePlus-style Filter & Tools bar (single slim row)
             egui::Frame::NONE
                 .fill(p.bg)
-                .inner_margin(Margin::symmetric(12, 8))
+                .inner_margin(Margin::symmetric(12, 7))
                 .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                        let mut remove_id = None;
-                        for chip in app.current_filters() {
-                            let label = if chip.operator.quotes_value() {
-                                format!(
-                                    "{} {} '{}'",
-                                    chip.column,
-                                    chip.operator.symbol(),
-                                    chip.value
-                                )
-                            } else {
-                                format!(
-                                    "{} {} {}",
-                                    chip.column,
-                                    chip.operator.symbol(),
-                                    chip.value
-                                )
-                            };
-                            egui::Frame::NONE
-                                .fill(p.bg)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0xcf, 0xd6, 0xe2)))
-                                .corner_radius(CornerRadius::same(6))
-                                .inner_margin(Margin::symmetric(8, 4))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        ui.label(
-                                            RichText::new(label)
-                                                .font(font_mono(11.5))
-                                                .color(p.text),
-                                        );
-                                        if ui
-                                            .add(
-                                                egui::Label::new(
-                                                    RichText::new("×")
-                                                        .font(font_sans_medium(12.0))
-                                                        .color(p.muted),
-                                                )
-                                                .sense(Sense::click()),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                            .clicked()
-                                        {
-                                            remove_id = Some(chip.id);
-                                        }
-                                    });
-                                });
-                        }
-                        if let Some(id) = remove_id {
-                            app.remove_filter(id);
-                        }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
+                        // Left: Filter trigger + active filter chips
                         if app.adding_filter {
                             let cols = app.active_columns();
                             egui::Frame::NONE
-                                .fill(Color32::from_rgb(0xf7, 0xfa, 0xff))
-                                .stroke(Stroke::new(1.0, p.accent))
-                                .corner_radius(CornerRadius::same(6))
+                                .fill(p.panel)
+                                .stroke(Stroke::new(if neo { 2.0 } else { 1.0 }, p.accent))
+                                .corner_radius(CornerRadius::same(if neo { 2 } else { 6 }))
                                 .inner_margin(Margin::symmetric(8, 3))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         egui::ComboBox::from_id_salt("filter_col")
                                             .selected_text(&app.new_filter_col)
-                                            .width(96.0)
+                                            .width(104.0)
                                             .show_ui(ui, |ui| {
                                                 for col in &cols {
                                                     ui.selectable_value(
@@ -868,11 +994,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         let edit_resp = ui.add(
                                             TextEdit::singleline(&mut app.new_filter_val)
                                                 .hint_text("nilai...")
-                                                .desired_width(92.0),
+                                                .desired_width(96.0),
                                         );
                                         let enter = edit_resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if (ui.small_button("Terapkan").clicked() || enter)
+                                        if (ui.small_button("Apply").clicked() || enter)
                                             && !app.new_filter_val.trim().is_empty()
                                         {
                                             let next_id = app.next_filter_id;
@@ -892,67 +1018,166 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         }
                                     });
                                 });
-                        } else if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("+ Filter")
+                        } else if app.is_live_connection && !active_cols.is_empty() {
+                            let filter_btn = egui::Button::new(
+                                RichText::new("+ Filter")
+                                    .font(font_sans_medium(11.5))
+                                    .color(p.text),
+                            )
+                            .fill(p.panel)
+                            .stroke(Stroke::new(if neo { 1.8 } else { 1.0 }, p.border))
+                            .corner_radius(CornerRadius::same(if neo { 2 } else { 5 }))
+                            .min_size(Vec2::new(0.0, 26.0));
+                            if ui
+                                .add(filter_btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let cols = app.active_columns();
+                                app.new_filter_col =
+                                    cols.first().map(|c| c.name.clone()).unwrap_or_default();
+                                app.adding_filter = true;
+                            }
+                        }
+
+                        let mut remove_id = None;
+                        for chip in app.current_filters() {
+                            let label = if chip.operator.quotes_value() {
+                                format!(
+                                    "{} {} '{}'",
+                                    chip.column,
+                                    chip.operator.symbol(),
+                                    chip.value
+                                )
+                            } else {
+                                format!(
+                                    "{} {} {}",
+                                    chip.column,
+                                    chip.operator.symbol(),
+                                    chip.value
+                                )
+                            };
+                            egui::Frame::NONE
+                                .fill(p.panel)
+                                .stroke(Stroke::new(if neo { 1.8 } else { 1.0 }, p.border))
+                                .corner_radius(CornerRadius::same(if neo { 2 } else { 5 }))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(label)
+                                                .font(font_mono(11.0))
+                                                .color(p.text),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new("×")
+                                                        .font(font_sans_medium(12.0))
+                                                        .color(p.muted),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            remove_id = Some(chip.id);
+                                        }
+                                    });
+                                });
+                        }
+                        if let Some(id) = remove_id {
+                            app.remove_filter(id);
+                        }
+
+                        // Right: Search + grouped tools (Export menu, Columns, Inspector, Refresh)
+                        if app.is_live_connection && !active_cols.is_empty() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+
+                                if secondary_button(ui, "↻").on_hover_text("Refresh tabel (Cmd+R)").clicked() {
+                                    app.pending_page_reload = true;
+                                    app.show_toast(
+                                        format!("Merefresh '{}'...", app.active_table),
+                                        false,
+                                    );
+                                }
+
+                                let insp_lbl = if app.show_inspector {
+                                    "● Inspector"
+                                } else {
+                                    "Inspector"
+                                };
+                                if secondary_button(ui, insp_lbl).clicked() {
+                                    app.show_inspector = !app.show_inspector;
+                                }
+
+                                let col_lbl = if app.show_col_picker {
+                                    "● Kolom"
+                                } else {
+                                    "Kolom"
+                                };
+                                if secondary_button(ui, col_lbl).clicked() {
+                                    app.show_col_picker = !app.show_col_picker;
+                                }
+
+                                ui.menu_button(
+                                    RichText::new("Export ▾")
                                         .font(font_sans_medium(11.5))
                                         .color(p.text),
-                                )
-                                .fill(p.bg)
-                                .stroke(Stroke::new(1.0, Color32::from_rgb(0xbf, 0xc7, 0xd4)))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(0.0, 24.0)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            let cols = app.active_columns();
-                            app.new_filter_col =
-                                cols.first().map(|c| c.name.clone()).unwrap_or_default();
-                            app.adding_filter = true;
-                        }
-
-                        if app.can_edit_active_table() {
-                            if secondary_button(ui, "+ Row").clicked() {
-                                app.start_add_row();
-                            }
-                            if let Some(sel_pk) = app.selected_row_pk.clone() {
-                                let del_lbl = if app.is_row_deleted(&sel_pk) {
-                                    "Batal Hapus"
-                                } else {
-                                    "Hapus Row"
-                                };
-                                if secondary_button(ui, del_lbl).clicked() {
-                                    app.toggle_delete_row(&sel_pk);
-                                }
-                            }
-                        }
-
-                        if app.is_live_connection && !active_cols.is_empty() {
-                            ui.add(
-                                TextEdit::singleline(&mut app.row_search)
-                                    .hint_text("Cari cepat...")
-                                    .font(font_mono(11.5))
-                                    .desired_width(126.0)
-                                    .margin(Margin::symmetric(8, 4)),
-                            );
-                            if secondary_button(ui, "Refresh").clicked() {
-                                app.pending_page_reload = true;
-                                app.show_toast(
-                                    format!("Merefresh '{}'...", app.active_table),
-                                    false,
+                                    |ui| {
+                                        let raw_rows: Vec<Vec<String>> =
+                                            visible_rows.iter().map(|(_, r)| r.clone()).collect();
+                                        if ui.button("Copy CSV").clicked() {
+                                            ctx.copy_text(fx::format_csv(&active_cols, &raw_rows));
+                                            app.show_toast(
+                                                format!("{} baris disalin sebagai CSV", raw_rows.len()),
+                                                false,
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy JSON").clicked() {
+                                            ctx.copy_text(fx::format_json(&active_cols, &raw_rows));
+                                            app.show_toast(
+                                                format!("{} baris disalin sebagai JSON", raw_rows.len()),
+                                                false,
+                                            );
+                                            ui.close();
+                                        }
+                                        if ui.button("Copy SQL INSERT").clicked() {
+                                            ctx.copy_text(fx::format_sql_inserts(
+                                                &app.active_table,
+                                                &active_cols,
+                                                &raw_rows,
+                                            ));
+                                            app.show_toast(
+                                                format!("{} INSERT SQL disalin", raw_rows.len()),
+                                                false,
+                                            );
+                                            ui.close();
+                                        }
+                                    },
                                 );
-                            }
-                            if let Some(sel_pk) = app.selected_row_pk.clone() {
-                                if app.can_edit_active_table()
-                                    && secondary_button(ui, "Duplikat").clicked()
-                                {
-                                    app.start_duplicate_row(&sel_pk);
-                                }
-                                if secondary_button(ui, "Salin Row").clicked() {
-                                    if let Some((_, row_vals)) =
-                                        visible_rows.iter().find(|(pk, _)| pk == &sel_pk)
+
+                                // Contextual row actions (only when a row is selected)
+                                if let Some(sel_pk) = app.selected_row_pk.clone() {
+                                    if app.can_edit_active_table() {
+                                        let del_lbl = if app.is_row_deleted(&sel_pk) {
+                                            "Batal Hapus"
+                                        } else {
+                                            "Hapus"
+                                        };
+                                        if secondary_button(ui, del_lbl).clicked() {
+                                            app.toggle_delete_row(&sel_pk);
+                                        }
+                                        if secondary_button(ui, "Duplikat").clicked() {
+                                            app.start_duplicate_row(&sel_pk);
+                                        }
+                                    }
+                                    if secondary_button(ui, "Salin").clicked()
+                                        && let Some((_, row_vals)) =
+                                            visible_rows.iter().find(|(pk, _)| pk == &sel_pk)
                                     {
                                         ctx.copy_text(fx::format_json(
                                             &active_cols,
@@ -961,85 +1186,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         app.show_toast("1 baris disalin sebagai JSON", false);
                                     }
                                 }
-                            }
-                            let data_lbl = if app.grid_view_mode == GridViewMode::Data {
-                                "● Data"
-                            } else {
-                                "Data"
-                            };
-                            let struct_lbl = if app.grid_view_mode == GridViewMode::Structure {
-                                "● Structure"
-                            } else {
-                                "Structure"
-                            };
-                            if secondary_button(ui, data_lbl).clicked() {
-                                app.grid_view_mode = GridViewMode::Data;
-                            }
-                            if secondary_button(ui, struct_lbl).clicked() {
-                                app.grid_view_mode = GridViewMode::Structure;
-                            }
-                            if secondary_button(ui, "CSV").clicked() {
-                                let raw_rows: Vec<Vec<String>> =
-                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
-                                ctx.copy_text(fx::format_csv(&active_cols, &raw_rows));
-                                app.show_toast(
-                                    format!("{} baris disalin sebagai CSV", raw_rows.len()),
-                                    false,
-                                );
-                            }
-                            if secondary_button(ui, "JSON").clicked() {
-                                let raw_rows: Vec<Vec<String>> =
-                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
-                                ctx.copy_text(fx::format_json(&active_cols, &raw_rows));
-                                app.show_toast(
-                                    format!("{} baris disalin sebagai JSON", raw_rows.len()),
-                                    false,
-                                );
-                            }
-                            if secondary_button(ui, "SQL").clicked() {
-                                let raw_rows: Vec<Vec<String>> =
-                                    visible_rows.iter().map(|(_, r)| r.clone()).collect();
-                                ctx.copy_text(fx::format_sql_inserts(
-                                    &app.active_table,
-                                    &active_cols,
-                                    &raw_rows,
-                                ));
-                                app.show_toast(
-                                    format!("{} INSERT SQL disalin", raw_rows.len()),
-                                    false,
-                                );
-                            }
-                            let col_lbl = if app.show_col_picker {
-                                "● Kolom"
-                            } else {
-                                "Kolom"
-                            };
-                            if secondary_button(ui, col_lbl).clicked() {
-                                app.show_col_picker = !app.show_col_picker;
-                            }
-                            let insp_lbl = if app.show_inspector {
-                                "● Inspector"
-                            } else {
-                                "Inspector"
-                            };
-                            if secondary_button(ui, insp_lbl).clicked() {
-                                app.show_inspector = !app.show_inspector;
-                            }
-                        }
 
-                        if let Some(msg) = &app.status_message {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                egui::Frame::NONE
-                                    .fill(p.badge_local_bg)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(8, 3))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new(msg)
-                                                .font(font_sans_medium(11.5))
-                                                .color(p.badge_local_fg),
-                                        );
-                                    });
+                                ui.add(
+                                    TextEdit::singleline(&mut app.row_search)
+                                        .hint_text("Cari di halaman...")
+                                        .font(font_mono(11.0))
+                                        .desired_width(142.0)
+                                        .margin(Margin::symmetric(8, 4)),
+                                );
                             });
                         }
                     });
@@ -1295,6 +1449,24 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 .filter(|(_, c)| !app.hidden_columns.contains(&c.name))
                 .collect();
             let cols = &active_cols;
+            if app.open_tabs.is_empty() || app.active_table.is_empty() {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(96.0);
+                    fx::animated_empty_hero(
+                        ui,
+                        "Tidak ada tabel terbuka",
+                        "Pilih tabel dari sidebar kiri atau buka SQL Editor untuk menjalankan query.",
+                        "TBL",
+                    );
+                    ui.add_space(18.0);
+                    if secondary_button(ui, &format!("Buka SQL editor  {}", shortcut_label("E")))
+                        .clicked()
+                    {
+                        app.set_screen(Screen::SqlEditor);
+                    }
+                });
+                return;
+            }
             if visible_col_pairs.is_empty() {
                 return;
             }

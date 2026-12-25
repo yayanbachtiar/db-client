@@ -216,6 +216,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         app.active_sql_tab_mut().sql.clear();
                     }
                     theme_toggle_button(ui);
+                    if link_button(ui, "Putus").clicked() {
+                        app.request_disconnect();
+                    }
+                    if link_button(ui, &format!("Koneksi  {}", shortcut_label("N"))).clicked() {
+                        app.set_screen(Screen::Connections);
+                    }
                     if secondary_button(ui, &shortcut_label("K")).clicked() {
                         app.toggle_palette();
                     }
@@ -390,6 +396,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             let tabs_w = ui.available_width();
             let mut switch_to = None;
             let mut close_id = None;
+            let mut close_others_id = None;
+            let mut close_right_id = None;
+            let mut close_left_id = None;
             let mut add_new = false;
             let can_close = app.sql_tabs.len() > 1;
             let tabs_snapshot: Vec<(u64, String, bool)> = app
@@ -407,7 +416,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     ui.set_min_width(tabs_w - 16.0);
                     let row_resp = ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
-                        for (id, title, tab_running) in tabs_snapshot {
+                        let total_sql_tabs = tabs_snapshot.len();
+                        for (tab_idx, (id, title, tab_running)) in
+                            tabs_snapshot.iter().cloned().enumerate()
+                        {
                             let is_active = id == active_id;
                             let tab_w = if can_close { 116.0 } else { 96.0 };
                             let (rect, resp) =
@@ -499,6 +511,45 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 active_tab_span = Some((rect.left(), rect.right()));
                             }
 
+                            resp.context_menu(|ui| {
+                                if ui
+                                    .add_enabled(can_close, egui::Button::new("Close Tab"))
+                                    .clicked()
+                                {
+                                    close_id = Some(id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        total_sql_tabs > 1,
+                                        egui::Button::new("Close Others"),
+                                    )
+                                    .clicked()
+                                {
+                                    close_others_id = Some(id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        tab_idx + 1 < total_sql_tabs,
+                                        egui::Button::new("Close to the Right"),
+                                    )
+                                    .clicked()
+                                {
+                                    close_right_id = Some(id);
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        tab_idx > 0,
+                                        egui::Button::new("Close to the Left"),
+                                    )
+                                    .clicked()
+                                {
+                                    close_left_id = Some(id);
+                                    ui.close();
+                                }
+                            });
                             if resp.clicked() && close_id != Some(id) {
                                 switch_to = Some(id);
                             }
@@ -545,7 +596,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             if let Some(id) = switch_to {
                 app.active_sql_tab_id = id;
             }
-            if let Some(id) = close_id {
+            if let Some(id) = close_others_id {
+                app.close_other_sql_tabs(id);
+            } else if let Some(id) = close_right_id {
+                app.close_right_sql_tabs(id);
+            } else if let Some(id) = close_left_id {
+                app.close_left_sql_tabs(id);
+            } else if let Some(id) = close_id {
                 app.close_sql_tab(id);
             }
             if add_new {

@@ -607,20 +607,163 @@ pub fn show_toast(
     false
 }
 
+/// Strips `-- line` and `/* block */` SQL comments before safety inspection.
+fn strip_sql_comments(sql: &str) -> String {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            out.push(' ');
+            continue;
+        }
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            out.push(' ');
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
 /// Returns a warning reason if SQL looks destructive (DROP, TRUNCATE, DELETE/UPDATE without WHERE).
 pub fn destructive_sql_reason(sql: &str) -> Option<&'static str> {
-    let upper = sql.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_uppercase();
+    let cleaned = strip_sql_comments(sql);
+    let upper = cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase();
     if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("DROP SCHEMA") {
         Some("Perintah DROP dapat menghapus objek database secara permanen.")
     } else if upper.contains("TRUNCATE ") {
         Some("Perintah TRUNCATE akan mengosongkan seluruh isi tabel.")
-    } else if upper.starts_with("DELETE ") && !upper.contains(" WHERE ") {
+    } else if upper
+        .split(';')
+        .map(str::trim)
+        .any(|stmt| stmt.starts_with("DELETE ") && !stmt.contains(" WHERE "))
+    {
         Some("DELETE tanpa WHERE akan menghapus SEMUA baris di tabel.")
-    } else if upper.starts_with("UPDATE ") && !upper.contains(" WHERE ") {
+    } else if upper
+        .split(';')
+        .map(str::trim)
+        .any(|stmt| stmt.starts_with("UPDATE ") && !stmt.contains(" WHERE "))
+    {
         Some("UPDATE tanpa WHERE akan mengubah SEMUA baris di tabel.")
     } else {
         None
     }
+}
+
+/// Renders a reusable confirmation modal. Returns `Some(true)` on confirm, `Some(false)` on cancel.
+pub fn show_confirm_modal(
+    ctx: &Context,
+    id_salt: &str,
+    title: &str,
+    message: &str,
+    confirm_label: &str,
+    danger: bool,
+) -> Option<bool> {
+    let p = palette();
+    let neo = is_neo();
+    let screen = ctx.content_rect();
+    let mut decision = None;
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        return Some(false);
+    }
+
+    egui::Area::new(Id::unique((id_salt, "backdrop")))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.left_top())
+        .show(ctx, |ui| {
+            let (rect, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+            );
+            if resp.clicked() {
+                decision = Some(false);
+            }
+        });
+
+    let border_c = if danger {
+        Color32::from_rgb(0xdc, 0x26, 0x26)
+    } else {
+        p.border
+    };
+    let fill_c = if neo && danger {
+        Color32::from_rgb(0xff, 0xe4, 0xe6)
+    } else {
+        p.bg
+    };
+
+    egui::Area::new(Id::unique((id_salt, "modal")))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(screen.center())
+        .pivot(Align2::CENTER_CENTER)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(fill_c)
+                .stroke(Stroke::new(if neo { 3.5 } else { 1.5 }, border_c))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .shadow(if neo {
+                    egui::Shadow {
+                        offset: [8, 8],
+                        blur: 0,
+                        spread: 0,
+                        color: Color32::BLACK,
+                    }
+                } else {
+                    egui::Shadow {
+                        offset: [0, 12],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_rgba_unmultiplied(15, 23, 42, 70),
+                    }
+                })
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .font(font_sans_semibold(15.5))
+                            .color(if danger {
+                                Color32::from_rgb(0x99, 0x1b, 0x1b)
+                            } else {
+                                p.text
+                            }),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(message)
+                            .font(font_sans_medium(12.5))
+                            .color(p.text),
+                    );
+                    ui.add_space(14.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if crate::theme::primary_button(ui, confirm_label).clicked() {
+                            decision = Some(true);
+                        }
+                        if crate::theme::secondary_button(ui, "Batalkan").clicked() {
+                            decision = Some(false);
+                        }
+                    });
+                });
+        });
+
+    decision
 }
 
 /// Computes quick summary stats for a column across loaded rows.
