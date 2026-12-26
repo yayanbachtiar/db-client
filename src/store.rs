@@ -12,7 +12,7 @@ use crate::theme::{DensityMode, ThemeMode};
 const CONNECTIONS_FILE: &str = "connections.json";
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Persisted user preferences (`language`, `theme`, `density`).
+/// Persisted user preferences (`language`, `theme`, `density`, `vibrancy`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -21,6 +21,8 @@ pub struct AppSettings {
     pub theme: ThemeMode,
     #[serde(default)]
     pub density: DensityMode,
+    #[serde(default)]
+    pub vibrancy: bool,
 }
 
 impl Default for AppSettings {
@@ -29,6 +31,7 @@ impl Default for AppSettings {
             language: Language::En,
             theme: ThemeMode::NeoBrutal,
             density: DensityMode::Compact,
+            vibrancy: false,
         }
     }
 }
@@ -273,6 +276,7 @@ mod tests {
             language: Language::Id,
             theme: ThemeMode::Clean,
             density: DensityMode::Comfortable,
+            vibrancy: true,
         };
         save_settings_to(&path, &custom).expect("save settings");
         assert_eq!(load_settings_from(&path), custom);

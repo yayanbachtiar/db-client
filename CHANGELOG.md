@@ -5,6 +5,16 @@ All notable changes to **DB Client** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.4] - 2026-12-26
+
+### Added
+- **Unified macOS titlebar** (`fullsize content view`) with integrated window traffic lights, sidebar toggle, search button (`Cmd+K`), `connection / table` breadcrumb, window dragging, and minimal actions (`SQL Editor` / `Data Grid`, `Inspect`, `Settings`).
+- **Settings dialog (`Cmd+,`)** consolidating `Theme` (`Clean Light`, `Neo-Brutalism`, `Glass Light`, `Glass Dark`), `Density` (`Compact` / `Comfortable`), and `Language` (`EN` / `ID`) in one place.
+
+### Changed
+- **UX deduplication**: removed duplicate `Settings`, `Inspector`, `SQL Editor`, `Connections`, `Cmd+K`, theme, density, and language buttons from inner toolbars and sidebars.
+- **Crisp Glass themes**: made `Glass Light` and `Glass Dark` fully solid and sharp by default (removed full-window OpenGL transparency blur that washed out text and data rows).
+
 ## [0.1.3] - 2026-12-26
 
 ### Added

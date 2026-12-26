@@ -20,6 +20,7 @@ enum PaletteAction {
     ConnectSaved(String),
     RefreshActiveTable,
     ToggleTheme,
+    OpenSettings,
     ToggleInspector,
     ToggleStructureView,
     ToggleShortcuts,
@@ -90,6 +91,12 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         label: i18n::switch_theme_label(theme_mode().toggle().label()),
         hint: "Theme".into(),
         action: PaletteAction::ToggleTheme,
+    });
+    items.push(PaletteItem {
+        category: t.cat_action,
+        label: "Open Settings".into(),
+        hint: shortcut_label(","),
+        action: PaletteAction::OpenSettings,
     });
     if app.is_live_connection {
         items.push(PaletteItem {
@@ -425,6 +432,9 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                 let next = theme_mode().toggle();
                 set_theme_mode(ctx, next);
                 app.show_toast(i18n::theme_toast(next.label()), false);
+            }
+            PaletteAction::OpenSettings => {
+                app.show_settings_modal = true;
             }
             PaletteAction::ToggleInspector => {
                 app.set_screen(Screen::DataGrid);

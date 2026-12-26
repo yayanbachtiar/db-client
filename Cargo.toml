@@ -1,6 +1,6 @@
 [package]
 name = "db-client"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2024"
 description = "Fast, native PostgreSQL desktop client built with Rust and egui"
 authors = ["yayanbachtiar"]

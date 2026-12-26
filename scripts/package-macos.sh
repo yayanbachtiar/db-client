@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="DB Client"
 BUNDLE_ID="com.yayanbachtiar.db-client"
-VERSION="0.1.3"
+VERSION="0.1.4"
 APP_DIR="$ROOT/target/release/$APP_NAME.app"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT

@@ -4,9 +4,9 @@ use crate::app::{ConnFeedback, DbClientApp, Screen};
 use crate::driver::{DbKind, Environment};
 use crate::i18n;
 use crate::theme::{
-    border_width, control_h, density_toggle_button, env_badge, font, font_mono, font_sans_medium,
-    font_sans_semibold, is_neo, lang_toggle_button, link_button, palette, primary_button_busy,
-    secondary_button, secondary_button_sized, size, stroke, theme_toggle_button, truncate_text,
+    border_width, control_h, env_badge, font, font_mono, font_sans_medium, font_sans_semibold,
+    is_neo, link_button, palette, primary_button_busy, secondary_button, secondary_button_sized,
+    size, stroke, truncate_text,
 };
 use crate::ui::fx;
 
@@ -16,6 +16,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let neo = is_neo();
     let bw = border_width();
     let ctx = ui.ctx().clone();
+
+    // Antigravity-style unified macOS titlebar
+    fx::show_unified_titlebar(app, ui);
 
     // TablePlus-style open connection tab strip (shown when at least one DB is open)
     fx::show_connection_tabs(app, ui);
@@ -31,18 +34,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 .inner_margin(Margin::symmetric(12, 12)),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if app.is_live_connection && link_button(ui, t.back).clicked() {
-                    app.set_screen(Screen::DataGrid);
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    theme_toggle_button(ui);
-                    density_toggle_button(ui);
-                    lang_toggle_button(ui);
+            if app.is_live_connection {
+                ui.horizontal(|ui| {
+                    if link_button(ui, t.back).clicked() {
+                        app.set_screen(Screen::DataGrid);
+                    }
                 });
-            });
-            ui.add_space(12.0);
+                ui.add_space(10.0);
+            }
 
             // Search + New connection button row (stored in egui temp state)
             let search_state_id = egui::Id::unique("conn_sidebar_search");

@@ -299,6 +299,7 @@ pub struct DbClientApp {
     pub screen: Screen,
     pub grid_view_mode: GridViewMode,
     pub show_inspector: bool,
+    pub show_sidebar: bool,
     pub inspected_cell: Option<(String, String, String)>,
     pub connections: Vec<ConnectionConfig>,
     pub active_connection_id: String,
@@ -346,6 +347,7 @@ pub struct DbClientApp {
     pub hidden_columns: HashSet<String>,
     pub show_col_picker: bool,
     pub show_shortcuts_modal: bool,
+    pub show_settings_modal: bool,
     pub pending_edits: Vec<PendingEdit>,
     pub pending_deletes: Vec<(String, String, String)>, // (table, pk_col, pk_val)
     pub pending_inserts: Vec<(String, Vec<(String, String)>)>, // (table, [(col, val)])
@@ -403,6 +405,7 @@ impl DbClientApp {
         i18n::set_lang(settings.language);
         crate::theme::set_theme_mode_quiet(settings.theme);
         crate::theme::set_density_mode_quiet(settings.density);
+        crate::theme::set_vibrancy_enabled_quiet(settings.vibrancy);
         install_theme(&cc.egui_ctx);
         let vibrancy = crate::macos_vibrancy::attach(cc);
 
@@ -418,6 +421,7 @@ impl DbClientApp {
             screen: start_screen,
             grid_view_mode: GridViewMode::Data,
             show_inspector: false,
+            show_sidebar: true,
             inspected_cell: None,
             connections: saved,
             active_connection_id,
@@ -464,6 +468,7 @@ impl DbClientApp {
             hidden_columns: HashSet::new(),
             show_col_picker: false,
             show_shortcuts_modal: false,
+            show_settings_modal: false,
             pending_edits: Vec::new(),
             pending_deletes: Vec::new(),
             pending_inserts: Vec::new(),
@@ -1898,6 +1903,10 @@ impl DbClientApp {
         }) {
             self.show_shortcuts_modal = !self.show_shortcuts_modal;
         } else if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Comma))
+        }) {
+            self.show_settings_modal = !self.show_settings_modal;
+        } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::E))
         }) {
             self.set_screen(Screen::SqlEditor);
@@ -2050,21 +2059,17 @@ pub fn group_tables_by_schema(tables: &[TableInfo], query: &str) -> Vec<(String,
 
 impl App for DbClientApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        if crate::theme::is_glass() {
-            [0.0, 0.0, 0.0, 0.0]
-        } else {
-            let bg = crate::theme::palette().bg;
-            [
-                bg.r() as f32 / 255.0,
-                bg.g() as f32 / 255.0,
-                bg.b() as f32 / 255.0,
-                1.0,
-            ]
-        }
+        let bg = crate::theme::palette().bg;
+        [
+            bg.r() as f32 / 255.0,
+            bg.g() as f32 / 255.0,
+            bg.b() as f32 / 255.0,
+            1.0,
+        ]
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.vibrancy.sync(crate::theme::theme_mode());
+        self.vibrancy.sync(crate::theme::theme_mode(), false);
         let ctx = ui.ctx().clone();
         self.poll_async_events(&ctx);
         if self.pending_page_reload && self.is_live_connection {
@@ -2083,6 +2088,9 @@ impl App for DbClientApp {
 
         // Keyboard shortcuts cheat-sheet overlay (Cmd+/)
         ui::fx::show_shortcuts_modal(&ctx, &mut self.show_shortcuts_modal);
+
+        // TablePlus-style Settings dialog (Cmd+,)
+        ui::fx::show_settings_modal(&ctx, &mut self.show_settings_modal);
 
         // Production write unlock modal (verifies against OS Keychain password)
         if self.show_unlock_modal {

@@ -22,7 +22,7 @@ mod imp {
     pub struct VibrancyState {
         effect_view: Option<Retained<NSVisualEffectView>>,
         window: Option<Retained<NSWindow>>,
-        last_mode: Option<ThemeMode>,
+        last_state: Option<(ThemeMode, bool)>,
     }
 
     pub fn attach(cc: &eframe::CreationContext<'_>) -> VibrancyState {
@@ -30,7 +30,7 @@ mod imp {
             return VibrancyState {
                 effect_view: None,
                 window: None,
-                last_mode: None,
+                last_state: None,
             };
         };
 
@@ -38,7 +38,7 @@ mod imp {
             return VibrancyState {
                 effect_view: None,
                 window: None,
-                last_mode: None,
+                last_state: None,
             };
         };
 
@@ -46,7 +46,7 @@ mod imp {
             return VibrancyState {
                 effect_view: None,
                 window: None,
-                last_mode: None,
+                last_state: None,
             };
         };
 
@@ -56,7 +56,7 @@ mod imp {
             return VibrancyState {
                 effect_view: None,
                 window: None,
-                last_mode: None,
+                last_state: None,
             };
         };
 
@@ -64,7 +64,7 @@ mod imp {
             return VibrancyState {
                 effect_view: None,
                 window: Some(window),
-                last_mode: None,
+                last_state: None,
             };
         };
 
@@ -76,9 +76,9 @@ mod imp {
         );
         effect.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
         effect.setState(NSVisualEffectState::Active);
-        effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
+        effect.setMaterial(NSVisualEffectMaterial::Sidebar);
 
-        // Place vibrancy behind the OpenGL view so glass panels show live macOS blur.
+        // Place vibrancy behind the OpenGL view so opted-in sidebar/toolbar chrome shows native macOS blur.
         content_view.addSubview_positioned_relativeTo(
             &effect,
             NSWindowOrderingMode::Below,
@@ -88,57 +88,51 @@ mod imp {
         let mut state = VibrancyState {
             effect_view: Some(effect),
             window: Some(window),
-            last_mode: None,
+            last_state: None,
         };
-        state.sync(crate::theme::theme_mode());
+        state.sync(
+            crate::theme::theme_mode(),
+            crate::theme::is_vibrancy_enabled(),
+        );
         state
     }
 
     impl VibrancyState {
-        pub fn sync(&mut self, mode: ThemeMode) {
-            if self.last_mode == Some(mode) {
+        pub fn sync(&mut self, mode: ThemeMode, vibrancy_enabled: bool) {
+            let key = (mode, vibrancy_enabled);
+            if self.last_state == Some(key) {
                 return;
             }
-            self.last_mode = Some(mode);
+            self.last_state = Some(key);
 
             let (Some(effect), Some(window)) = (&self.effect_view, &self.window) else {
                 return;
             };
 
-            match mode {
-                ThemeMode::GlassLight => {
-                    effect.setHidden(false);
-                    effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
-                    effect.setState(NSVisualEffectState::Active);
-                    window.setOpaque(false);
-                    window.setBackgroundColor(Some(&NSColor::clearColor()));
-                    let name = unsafe { NSAppearanceNameAqua };
-                    if let Some(app) = NSAppearance::appearanceNamed(name) {
-                        effect.setAppearance(Some(&app));
-                        window.setAppearance(Some(&app));
-                    }
-                }
-                ThemeMode::GlassDark => {
-                    effect.setHidden(false);
-                    effect.setMaterial(NSVisualEffectMaterial::UnderWindowBackground);
-                    effect.setState(NSVisualEffectState::Active);
-                    window.setOpaque(false);
-                    window.setBackgroundColor(Some(&NSColor::clearColor()));
-                    let name = unsafe { NSAppearanceNameDarkAqua };
-                    if let Some(app) = NSAppearance::appearanceNamed(name) {
-                        effect.setAppearance(Some(&app));
-                        window.setAppearance(Some(&app));
-                    }
-                }
-                ThemeMode::Clean | ThemeMode::NeoBrutal => {
-                    effect.setHidden(true);
-                    window.setOpaque(true);
-                    let name = NSString::from_str("NSAppearanceNameAqua");
-                    if let Some(app) = NSAppearance::appearanceNamed(&name) {
-                        window.setAppearance(Some(&app));
-                    }
-                }
+            let is_dark = mode == ThemeMode::GlassDark;
+            let use_blur = vibrancy_enabled && mode != ThemeMode::NeoBrutal;
+
+            if use_blur {
+                effect.setHidden(false);
+                effect.setMaterial(NSVisualEffectMaterial::Sidebar);
+                effect.setState(NSVisualEffectState::Active);
+                window.setOpaque(false);
+                window.setBackgroundColor(Some(&NSColor::clearColor()));
+            } else {
+                effect.setHidden(true);
+                window.setOpaque(true);
             }
+
+            let name = if is_dark {
+                unsafe { NSAppearanceNameDarkAqua }
+            } else {
+                unsafe { NSAppearanceNameAqua }
+            };
+            if let Some(app) = NSAppearance::appearanceNamed(name) {
+                effect.setAppearance(Some(&app));
+                window.setAppearance(Some(&app));
+            }
+            let _ = NSString::from_str;
         }
     }
 }
@@ -154,7 +148,7 @@ mod imp {
     }
 
     impl VibrancyState {
-        pub fn sync(&mut self, _mode: ThemeMode) {}
+        pub fn sync(&mut self, _mode: ThemeMode, _vibrancy_enabled: bool) {}
     }
 }
 

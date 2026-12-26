@@ -7,10 +7,9 @@ use egui_extras::{Column, TableBuilder};
 use crate::app::{DbClientApp, Screen};
 use crate::i18n;
 use crate::theme::{
-    bar_h, border_width, control_h, density_toggle_button, font, font_mono, font_mono_medium,
-    font_sans_medium, font_sans_semibold, is_neo, lang_toggle_button, link_button, palette,
-    primary_button_busy, row_h, secondary_button, secondary_button_sized, shortcut_label, size,
-    stroke, theme_toggle_button,
+    bar_h, border_width, control_h, font, font_mono, font_mono_medium, font_sans_medium,
+    font_sans_semibold, is_neo, link_button, palette, primary_button_busy, row_h,
+    secondary_button, secondary_button_sized, shortcut_label, size, stroke,
 };
 use crate::ui::fx;
 
@@ -162,6 +161,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let active_title = app.active_sql_tab().title.clone();
     let is_running = app.active_sql_tab().running;
 
+    // Antigravity-style unified macOS titlebar
+    fx::show_unified_titlebar(app, ui);
+
     // TablePlus-style open connection tab strip
     fx::show_connection_tabs(app, ui);
 
@@ -239,22 +241,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     if secondary_button(ui, t.clear_editor).clicked() {
                         app.active_sql_tab_mut().sql.clear();
                     }
-                    lang_toggle_button(ui);
-                    density_toggle_button(ui);
-                    theme_toggle_button(ui);
                     if link_button(ui, t.disconnect).clicked() {
                         app.request_disconnect();
-                    }
-                    if link_button(ui, &format!("{} {}", t.connections, shortcut_label("N")))
-                        .clicked()
-                    {
-                        app.set_screen(Screen::Connections);
-                    }
-                    if secondary_button_sized(ui, &shortcut_label("K"), 64.0, control_h())
-                        .on_hover_text(t.open_command_palette)
-                        .clicked()
-                    {
-                        app.toggle_palette();
                     }
                 });
             });

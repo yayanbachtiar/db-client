@@ -6,7 +6,9 @@ fn main() -> eframe::Result<()> {
             .with_title("DB Client")
             .with_inner_size([1360.0, 840.0])
             .with_min_inner_size([960.0, 620.0])
-            .with_transparent(true),
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false),
         ..Default::default()
     };
 

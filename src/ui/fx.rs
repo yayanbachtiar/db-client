@@ -1051,6 +1051,370 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
     }
 }
 
+/// Renders a TablePlus-style Settings dialog (`Cmd+,`) with dedicated Appearance, Density,
+/// macOS Window Vibrancy, and Language layers.
+pub fn show_settings_modal(ctx: &Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+    let p = palette();
+    let neo = is_neo();
+    let bw = border_width();
+    let mut close = false;
+
+    egui::Area::new(Id::unique("settings_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(Pos2::ZERO)
+        .show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            ui.painter().rect_filled(
+                screen,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 100),
+            );
+            let (_, resp) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+            if resp.clicked() {
+                close = true;
+            }
+        });
+
+    egui::Area::new(Id::unique("settings_card"))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.bg)
+                .stroke(Stroke::new(bw, p.border))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .shadow(egui::Shadow {
+                    offset: if neo { [5, 5] } else { [0, 12] },
+                    blur: if neo { 0 } else { 28 },
+                    spread: 0,
+                    color: if neo {
+                        p.border
+                    } else {
+                        Color32::from_rgba_unmultiplied(0, 0, 0, 56)
+                    },
+                })
+                .inner_margin(egui::Margin::same(20))
+                .show(ui, |ui| {
+                    ui.set_width(440.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Settings")
+                                .font(font_sans_semibold(15.5))
+                                .color(p.text),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::theme::secondary_button_sized(ui, "Done", 64.0, 26.0)
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // Appearance -> Theme selector
+                    ui.label(
+                        egui::RichText::new("THEME")
+                            .font(font_sans_semibold(10.5))
+                            .color(p.muted),
+                    );
+                    ui.add_space(6.0);
+                    let cur_theme = crate::theme::theme_mode();
+                    let themes = [
+                        crate::theme::ThemeMode::Clean,
+                        crate::theme::ThemeMode::NeoBrutal,
+                        crate::theme::ThemeMode::GlassLight,
+                        crate::theme::ThemeMode::GlassDark,
+                    ];
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for mode in themes {
+                            let selected = mode == cur_theme;
+                            let resp = if selected {
+                                crate::theme::primary_button(ui, mode.label())
+                            } else {
+                                crate::theme::secondary_button(ui, mode.label())
+                            };
+                            if resp.clicked() {
+                                crate::theme::set_theme_mode(ctx, mode);
+                            }
+                        }
+                    });
+
+                    ui.add_space(14.0);
+
+                    // Density
+                    ui.label(
+                        egui::RichText::new("DENSITY")
+                            .font(font_sans_semibold(10.5))
+                            .color(p.muted),
+                    );
+                    ui.add_space(6.0);
+                    let cur_density = crate::theme::density_mode();
+                    ui.horizontal(|ui| {
+                        for (mode, lbl) in [
+                            (crate::theme::DensityMode::Compact, "Compact"),
+                            (crate::theme::DensityMode::Comfortable, "Comfortable"),
+                        ] {
+                            let resp = if mode == cur_density {
+                                crate::theme::primary_button(ui, lbl)
+                            } else {
+                                crate::theme::secondary_button(ui, lbl)
+                            };
+                            if resp.clicked() {
+                                crate::theme::set_density_mode(ctx, mode);
+                            }
+                        }
+                    });
+
+                    ui.add_space(14.0);
+
+                    // Language
+                    ui.label(
+                        egui::RichText::new("LANGUAGE")
+                            .font(font_sans_semibold(10.5))
+                            .color(p.muted),
+                    );
+                    ui.add_space(6.0);
+                    let cur_lang = crate::i18n::lang();
+                    ui.horizontal(|ui| {
+                        for (lang, lbl) in [
+                            (crate::i18n::Language::En, "English"),
+                            (crate::i18n::Language::Id, "Bahasa Indonesia"),
+                        ] {
+                            let resp = if lang == cur_lang {
+                                crate::theme::primary_button(ui, lbl)
+                            } else {
+                                crate::theme::secondary_button(ui, lbl)
+                            };
+                            if resp.clicked() {
+                                crate::i18n::set_lang(lang);
+                                crate::theme::persist_settings();
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
+
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Shortcut: {}",
+                            crate::theme::shortcut_label(",")
+                        ))
+                        .font(crate::theme::font_mono(10.5))
+                        .color(p.muted),
+                    );
+                });
+        });
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || close {
+        *open = false;
+    }
+}
+
+/// Renders an Antigravity-style unified macOS titlebar where window traffic lights sit
+/// directly inside the single top bar, with sidebar toggle, search, breadcrumb, and minimal actions.
+pub fn show_unified_titlebar(app: &mut crate::app::DbClientApp, ui: &mut egui::Ui) {
+    let p = palette();
+    let neo = is_neo();
+    let bw = border_width();
+    let ctx = ui.ctx().clone();
+    let left_inset: i8 = if cfg!(target_os = "macos") { 76 } else { 12 };
+
+    let conn_name = app
+        .active_connection()
+        .map(|c| c.name.clone())
+        .unwrap_or_default();
+    let screen_title = match app.screen {
+        crate::app::Screen::DataGrid => {
+            if app.active_table.is_empty() {
+                "Data Grid".to_string()
+            } else {
+                app.active_table.clone()
+            }
+        }
+        crate::app::Screen::SqlEditor => app.active_sql_tab().title.clone(),
+        crate::app::Screen::Connections => "Connections".to_string(),
+    };
+    let env = app
+        .active_connection()
+        .map(|c| c.environment)
+        .unwrap_or(crate::driver::Environment::Local);
+    let is_loading = match app.screen {
+        crate::app::Screen::DataGrid => app.page_loading || app.tables_loading,
+        crate::app::Screen::SqlEditor => app.active_sql_tab().running,
+        crate::app::Screen::Connections => app.conn_busy,
+    };
+
+    egui::Panel::top("unified_titlebar")
+        .exact_size(38.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(if neo { bw } else { 1.0 }, p.border_subtle))
+                .inner_margin(egui::Margin {
+                    left: left_inset,
+                    right: 12,
+                    top: 0,
+                    bottom: 0,
+                }),
+        )
+        .show(ui, |ui| {
+            if app.is_live_connection {
+                env_accent_strip(ui, env, is_loading);
+            }
+
+            // Allow dragging the window by grabbing empty space in the titlebar.
+            let bar_rect = ui.max_rect();
+            let drag_resp = ui.interact(
+                bar_rect,
+                Id::unique("unified_titlebar_drag"),
+                egui::Sense::drag(),
+            );
+            if drag_resp.drag_started_by(egui::PointerButton::Primary) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+
+            ui.horizontal_centered(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+
+                // Sidebar toggle (Antigravity-style split-box glyph)
+                if app.screen == crate::app::Screen::DataGrid {
+                    let (r, resp) =
+                        ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                    let resp = resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Toggle Sidebar");
+                    if resp.hovered() {
+                        ui.painter().rect_filled(
+                            r,
+                            CornerRadius::same(if neo { 0 } else { 5 }),
+                            p.hover,
+                        );
+                    }
+                    let icon_r = egui::Rect::from_center_size(r.center(), Vec2::new(13.0, 11.0));
+                    let icon_c = if app.show_sidebar { p.text } else { p.muted };
+                    ui.painter().rect_stroke(
+                        icon_r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.2, icon_c),
+                        egui::StrokeKind::Inside,
+                    );
+                    if app.show_sidebar {
+                        let fill_r = egui::Rect::from_min_max(
+                            icon_r.min,
+                            pos2(icon_r.left() + 4.5, icon_r.bottom()),
+                        );
+                        ui.painter()
+                            .rect_filled(fill_r, CornerRadius::same(1), icon_c);
+                    } else {
+                        ui.painter().vline(
+                            icon_r.left() + 4.5,
+                            icon_r.y_range(),
+                            Stroke::new(1.2, icon_c),
+                        );
+                    }
+                    if resp.clicked() {
+                        app.show_sidebar = !app.show_sidebar;
+                    }
+                }
+
+                // Search / Command Palette icon button
+                let (sr, sresp) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
+                let sresp = sresp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Search ({})", crate::theme::shortcut_label("K")));
+                if sresp.hovered() {
+                    ui.painter().rect_filled(
+                        sr,
+                        CornerRadius::same(if neo { 0 } else { 5 }),
+                        p.hover,
+                    );
+                }
+                let sc = sr.center() + egui::vec2(-1.0, -1.0);
+                ui.painter()
+                    .circle_stroke(sc, 4.2, Stroke::new(1.3, p.secondary));
+                ui.painter().line_segment(
+                    [sc + egui::vec2(3.0, 3.0), sc + egui::vec2(6.0, 6.0)],
+                    Stroke::new(1.3, p.secondary),
+                );
+                if sresp.clicked() {
+                    app.toggle_palette();
+                }
+
+                ui.add_space(6.0);
+
+                // Breadcrumb: conn_name / active_table
+                if !conn_name.is_empty() && app.screen != crate::app::Screen::Connections {
+                    ui.label(
+                        egui::RichText::new(&conn_name)
+                            .font(font_sans_medium(12.5))
+                            .color(p.secondary),
+                    );
+                    ui.label(
+                        egui::RichText::new("/")
+                            .font(font_sans_medium(12.5))
+                            .color(p.muted),
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(&screen_title)
+                        .font(font_sans_semibold(12.5))
+                        .color(p.text),
+                );
+
+                // Right-aligned minimal actions (Antigravity-style)
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if crate::theme::secondary_button_sized(ui, "Settings", 0.0, 24.0)
+                        .on_hover_text(crate::theme::shortcut_label(","))
+                        .clicked()
+                    {
+                        app.show_settings_modal = true;
+                    }
+
+                    if app.screen == crate::app::Screen::DataGrid {
+                        let lbl = if app.show_inspector {
+                            "Inspector"
+                        } else {
+                            "Inspect"
+                        };
+                        if crate::theme::secondary_button_sized(ui, lbl, 0.0, 24.0)
+                            .on_hover_text("Toggle Cell Inspector")
+                            .clicked()
+                        {
+                            app.show_inspector = !app.show_inspector;
+                        }
+                    }
+
+                    if app.is_live_connection {
+                        let (pill_lbl, target) = match app.screen {
+                            crate::app::Screen::DataGrid => {
+                                ("SQL Editor", crate::app::Screen::SqlEditor)
+                            }
+                            crate::app::Screen::SqlEditor => {
+                                ("Data Grid", crate::app::Screen::DataGrid)
+                            }
+                            crate::app::Screen::Connections => {
+                                ("Data Grid", crate::app::Screen::DataGrid)
+                            }
+                        };
+                        if crate::theme::secondary_button_sized(ui, pill_lbl, 0.0, 24.0).clicked() {
+                            app.set_screen(target);
+                        }
+                    }
+                });
+            });
+        });
+}
+
 /// Renders a TablePlus-style horizontal tab strip for all open live connections.
 /// Allows instant switching between connections without disconnecting and a `+` button to open another.
 pub fn show_connection_tabs(app: &mut crate::app::DbClientApp, ui: &mut egui::Ui) {

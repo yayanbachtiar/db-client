@@ -7,11 +7,10 @@ use crate::app::{DbClientApp, GridViewMode, Screen};
 use crate::i18n;
 use crate::mock::{FilterChip, FilterOp, PendingEdit};
 use crate::theme::{
-    bar_h, border_width, control_h, control_h_sm, density_toggle_button, draw_chevron_down,
-    env_badge, font, font_mono, font_mono_medium, font_sans_medium, font_sans_semibold, is_neo,
-    lang_toggle_button, link_button, palette, primary_button, row_h, secondary_button,
-    secondary_button_sized, shortcut_label, sidebar_row_h, size, stroke, theme_toggle_button,
-    truncate_text,
+    bar_h, border_width, control_h, control_h_sm, draw_chevron_down, env_badge, font, font_mono,
+    font_mono_medium, font_sans_medium, font_sans_semibold, is_neo, link_button, palette,
+    primary_button, row_h, secondary_button, secondary_button_sized, shortcut_label,
+    sidebar_row_h, size, stroke, truncate_text,
 };
 use crate::ui::fx;
 
@@ -40,6 +39,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
         .as_ref()
         .map(|c| c.environment)
         .unwrap_or(crate::driver::Environment::Local);
+
+    // Antigravity-style unified macOS titlebar
+    fx::show_unified_titlebar(app, ui);
 
     // TablePlus-style open connection tab strip
     fx::show_connection_tabs(app, ui);
@@ -120,33 +122,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     {
                         app.show_shortcuts_modal = !app.show_shortcuts_modal;
                     }
-                    lang_toggle_button(ui);
-                    density_toggle_button(ui);
-                    theme_toggle_button(ui);
-                    if secondary_button_sized(ui, &shortcut_label("K"), 64.0, control_h())
-                        .on_hover_text(t.open_command_palette)
-                        .clicked()
-                    {
-                        app.toggle_palette();
-                    }
                     if link_button(ui, t.disconnect).clicked() {
                         app.request_disconnect();
-                    }
-                    if link_button(ui, &format!("{} {}", t.connections, shortcut_label("N")))
-                        .clicked()
-                    {
-                        app.set_screen(Screen::Connections);
-                    }
-                    if link_button(ui, &format!("{} {}", t.sql_editor, shortcut_label("E")))
-                        .clicked()
-                    {
-                        app.set_screen(Screen::SqlEditor);
                     }
                 });
             });
         });
 
     // Left sidebar: schema & table list
+    if app.show_sidebar {
     egui::Panel::left("schema_sidebar")
         .exact_size(224.0)
         .resizable(false)
@@ -371,6 +355,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 });
             }
         });
+    }
 
     // Bottom pagination footer
     let is_live = app.is_live_connection;
@@ -1214,18 +1199,6 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         i18n::refreshing_table_toast(&app.active_table),
                                         false,
                                     );
-                                }
-
-                                let insp_lbl = if app.show_inspector {
-                                    t.inspector_active
-                                } else {
-                                    t.inspector
-                                };
-                                if secondary_button(ui, insp_lbl)
-                                    .on_hover_text(t.inspector_hover)
-                                    .clicked()
-                                {
-                                    app.show_inspector = !app.show_inspector;
                                 }
 
                                 let col_lbl = if app.show_col_picker {

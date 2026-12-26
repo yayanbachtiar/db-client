@@ -170,6 +170,7 @@ impl DensityMode {
 
 static THEME_MODE_CODE: AtomicU8 = AtomicU8::new(1); // ThemeMode::NeoBrutal
 static COMPACT_ACTIVE: AtomicBool = AtomicBool::new(true);
+static VIBRANCY_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 pub fn is_neo() -> bool {
     theme_mode() == ThemeMode::NeoBrutal
@@ -181,6 +182,20 @@ pub fn is_glass() -> bool {
 
 pub fn is_dark() -> bool {
     theme_mode() == ThemeMode::GlassDark
+}
+
+pub fn is_vibrancy_enabled() -> bool {
+    VIBRANCY_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub fn set_vibrancy_enabled(ctx: &Context, enabled: bool) {
+    VIBRANCY_ACTIVE.store(enabled, Ordering::Relaxed);
+    persist_settings();
+    ctx.request_repaint();
+}
+
+pub fn set_vibrancy_enabled_quiet(enabled: bool) {
+    VIBRANCY_ACTIVE.store(enabled, Ordering::Relaxed);
 }
 
 pub fn is_compact() -> bool {
@@ -200,6 +215,7 @@ pub fn persist_settings() {
         language: i18n::lang(),
         theme: theme_mode(),
         density: density_mode(),
+        vibrancy: is_vibrancy_enabled(),
     };
     let _ = crate::store::save_settings(&settings);
 }
@@ -399,28 +415,29 @@ pub const NEO_PALETTE: Palette = Palette {
     sql_comment: Color32::from_rgb(0x52, 0x52, 0x5b),
 };
 
-/// macOS-inspired Liquid Glass (Light): frosted cool surfaces, crisp white specular edges, vibrant blue accent.
+/// Crisp Glass Light palette: clean frosted slate tones, rounded specular borders, vibrant macOS blue accent.
+/// Fully opaque by default so text and data rows stay razor-sharp; optional sidebar/toolbar blur lives in Settings.
 pub const GLASS_LIGHT_PALETTE: Palette = Palette {
-    bg: Color32::from_rgba_premultiplied(210, 214, 220, 222),
-    panel: Color32::from_rgba_premultiplied(196, 202, 212, 212),
-    sidebar: Color32::from_rgba_premultiplied(178, 186, 198, 198),
-    hover: Color32::from_rgba_premultiplied(198, 210, 228, 228),
-    border: Color32::from_rgb(0xc8, 0xd4, 0xe8),
-    border_subtle: Color32::from_rgb(0xdc, 0xe4, 0xf2),
+    bg: Color32::from_rgb(0xfb, 0xfc, 0xfe),
+    panel: Color32::from_rgb(0xee, 0xf2, 0xf8),
+    sidebar: Color32::from_rgb(0xe7, 0xed, 0xf6),
+    hover: Color32::from_rgb(0xdc, 0xe6, 0xf5),
+    border: Color32::from_rgb(0xc8, 0xd4, 0xe6),
+    border_subtle: Color32::from_rgb(0xdf, 0xe6, 0xf1),
     text: Color32::from_rgb(0x0f, 0x17, 0x2a),
     secondary: Color32::from_rgb(0x47, 0x55, 0x69),
     muted: Color32::from_rgb(0x6e, 0x7e, 0x96),
     accent: Color32::from_rgb(0x00, 0x7a, 0xff),
     accent_hover: Color32::from_rgb(0x00, 0x62, 0xcc),
     on_accent: Color32::WHITE,
-    badge_local_bg: Color32::from_rgba_premultiplied(180, 212, 194, 220),
+    badge_local_bg: Color32::from_rgb(0xdc, 0xf5, 0xe6),
     badge_local_fg: Color32::from_rgb(0x0f, 0x6a, 0x38),
-    badge_staging_bg: Color32::from_rgba_premultiplied(188, 204, 225, 225),
+    badge_staging_bg: Color32::from_rgb(0xdc, 0xec, 0xff),
     badge_staging_fg: Color32::from_rgb(0x00, 0x56, 0xb8),
-    badge_prod_bg: Color32::from_rgba_premultiplied(230, 206, 190, 230),
+    badge_prod_bg: Color32::from_rgb(0xff, 0xe8, 0xda),
     badge_prod_fg: Color32::from_rgb(0x9a, 0x34, 0x12),
-    pending_cell: Color32::from_rgba_premultiplied(224, 212, 158, 225),
-    pending_bar: Color32::from_rgba_premultiplied(235, 228, 196, 235),
+    pending_cell: Color32::from_rgb(0xfe, 0xf0, 0xb4),
+    pending_bar: Color32::from_rgb(0xff, 0xf7, 0xd4),
     pending_border: Color32::from_rgb(0xe8, 0xcb, 0x74),
     sql_keyword: Color32::from_rgb(0x6d, 0x28, 0xd9),
     sql_string: Color32::from_rgb(0x0e, 0x74, 0x45),
@@ -428,12 +445,13 @@ pub const GLASS_LIGHT_PALETTE: Palette = Palette {
     sql_comment: Color32::from_rgb(0x74, 0x84, 0x9c),
 };
 
-/// macOS-inspired Liquid Glass (Dark): obsidian translucent surfaces, luminous hairline borders, vibrant sapphire accent.
+/// Crisp Glass Dark palette: obsidian slate surfaces, luminous hairline borders, vibrant sapphire accent.
+/// Fully opaque by default so text and data rows stay razor-sharp; optional sidebar/toolbar blur lives in Settings.
 pub const GLASS_DARK_PALETTE: Palette = Palette {
-    bg: Color32::from_rgba_premultiplied(16, 20, 28, 222),
-    panel: Color32::from_rgba_premultiplied(22, 27, 37, 212),
-    sidebar: Color32::from_rgba_premultiplied(14, 18, 27, 196),
-    hover: Color32::from_rgba_premultiplied(40, 50, 68, 230),
+    bg: Color32::from_rgb(0x13, 0x17, 0x20),
+    panel: Color32::from_rgb(0x1b, 0x21, 0x2e),
+    sidebar: Color32::from_rgb(0x16, 0x1b, 0x26),
+    hover: Color32::from_rgb(0x28, 0x32, 0x46),
     border: Color32::from_rgb(0x31, 0x3c, 0x52),
     border_subtle: Color32::from_rgb(0x23, 0x2b, 0x3b),
     text: Color32::from_rgb(0xec, 0xf1, 0xf8),
@@ -442,14 +460,14 @@ pub const GLASS_DARK_PALETTE: Palette = Palette {
     accent: Color32::from_rgb(0x0a, 0x84, 0xff),
     accent_hover: Color32::from_rgb(0x3b, 0x9e, 0xff),
     on_accent: Color32::WHITE,
-    badge_local_bg: Color32::from_rgba_premultiplied(22, 62, 42, 220),
+    badge_local_bg: Color32::from_rgb(0x16, 0x3e, 0x2a),
     badge_local_fg: Color32::from_rgb(0x6e, 0xe7, 0xa8),
-    badge_staging_bg: Color32::from_rgba_premultiplied(20, 52, 92, 225),
+    badge_staging_bg: Color32::from_rgb(0x14, 0x34, 0x5c),
     badge_staging_fg: Color32::from_rgb(0x7d, 0xc4, 0xff),
-    badge_prod_bg: Color32::from_rgba_premultiplied(84, 34, 24, 230),
+    badge_prod_bg: Color32::from_rgb(0x54, 0x22, 0x18),
     badge_prod_fg: Color32::from_rgb(0xff, 0xa0, 0x7a),
-    pending_cell: Color32::from_rgba_premultiplied(92, 74, 22, 210),
-    pending_bar: Color32::from_rgba_premultiplied(64, 52, 18, 225),
+    pending_cell: Color32::from_rgb(0x4c, 0x3e, 0x14),
+    pending_bar: Color32::from_rgb(0x38, 0x2e, 0x12),
     pending_border: Color32::from_rgb(0x9a, 0x7b, 0x2c),
     sql_keyword: Color32::from_rgb(0xc4, 0x90, 0xff),
     sql_string: Color32::from_rgb(0x6e, 0xe7, 0xa8),
