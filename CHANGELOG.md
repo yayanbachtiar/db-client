@@ -5,6 +5,19 @@ All notable changes to **DB Client** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2026-12-26
+
+### Added
+- **Multi-language UI (EN / ID)** (`src/i18n.rs`) with persisted language toggle in the header and Connections sidebar.
+- **Liquid Glass themes (`Glass Light` & `Glass Dark`)** in `src/theme.rs` with frosted translucent surfaces, rounded corners, specular hairline borders, and dark-mode SQL syntax highlighting.
+- **Native macOS Vibrancy** (`src/macos_vibrancy.rs`) using GPU-composited `NSVisualEffectView` (`UnderWindowBackground` / `BehindWindow`) behind a transparent `eframe` surface with automatic Aqua/DarkAqua appearance switching.
+- **TablePlus-style Multiple Open Connections**: concurrent `live_drivers`, isolated per-connection session state (tables, open tabs, filters, sorting, SQL tabs, staged edits), instant switching without reconnect, per-tab close (`×`), and a top connection tab strip with `+`.
+- **Copy Markdown** export (GFM table) in Data Grid Export menu and SQL Editor results toolbar (`MD`).
+- **Pin / Favorite Tables** persisted per connection (`pinned_tables.json`) with a `★ Pinned` section at the top of the sidebar and right-click Pin/Unpin context menu.
+
+### Fixed
+- **Reduced idle CPU usage**: removed continuous `request_repaint_after` loops in `fx::pulsing_dot` and `fx::animated_empty_hero` so the app stays quiet when idle.
+
 ## [0.1.2] - 2026-12-25
 
 ### Added

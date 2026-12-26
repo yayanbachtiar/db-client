@@ -132,7 +132,7 @@ pub fn env_accent_strip(ui: &Ui, env: Environment, busy: bool) {
     }
 }
 
-/// Draws a breathing status dot indicating live/active connection state.
+/// Draws a status dot indicating live/active connection state without forcing idle repaints.
 pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
     let size = Vec2::splat(14.0);
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
@@ -140,17 +140,11 @@ pub fn pulsing_dot(ui: &mut Ui, color: Color32, active: bool) {
     let painter = ui.painter();
 
     if active {
-        let t = ui.input(|i| i.time) as f32;
-        let pulse = (t * 2.4).sin() * 0.5 + 0.5;
-        let halo_r = 4.2 + pulse * 3.2;
-        let halo_alpha = (66.0 * (1.0 - pulse * 0.72)) as u8;
         painter.circle_filled(
             center,
-            halo_r,
-            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), halo_alpha),
+            6.0,
+            Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 44),
         );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
     }
 
     painter.circle_filled(center, 3.6, color);
@@ -344,26 +338,19 @@ pub fn draw_value_pill(ui: &mut Ui, label: &str, bg: Color32, fg: Color32) {
         .galley(rect.min + pad, galley, if neo { p.text } else { fg });
 }
 
-/// Renders an animated floating database icon with concentric breathing rings.
+/// Renders a static empty-state database hero without forcing continuous idle repaints.
 pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph: &str) {
     let p = palette();
     let neo = is_neo();
-    let t = ui.input(|i| i.time) as f32;
-    let bob = (t * 2.0).sin() * 4.0;
-    let pulse = (t * 1.8).sin() * 0.5 + 0.5;
 
     let (hero_rect, _) = ui.allocate_exact_size(vec2(120.0, 96.0), egui::Sense::hover());
-    let center = pos2(hero_rect.center().x, hero_rect.center().y + bob);
+    let center = hero_rect.center();
     let painter = ui.painter();
 
     if neo {
         let card = Rect::from_center_size(center, vec2(74.0, 64.0));
         let radius = CornerRadius::ZERO;
-        painter.rect_filled(
-            card.translate(vec2(7.0 + pulse * 2.0, 7.0 + pulse * 2.0)),
-            radius,
-            p.border,
-        );
+        painter.rect_filled(card.translate(vec2(7.0, 7.0)), radius, p.border);
         painter.rect_filled(card, radius, p.accent);
         painter.rect_stroke(
             card,
@@ -381,12 +368,12 @@ pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph:
     } else {
         painter.circle_filled(
             center,
-            36.0 + pulse * 10.0,
-            Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, (20.0 * (1.0 - pulse * 0.5)) as u8),
+            40.0,
+            Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 16),
         );
         painter.circle_filled(
             center,
-            28.0 + pulse * 4.0,
+            30.0,
             Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 26),
         );
         painter.circle_filled(center, 24.0, p.bg);
@@ -416,9 +403,6 @@ pub fn animated_empty_hero(ui: &mut Ui, title: &str, subtitle: &str, icon_glyph:
             .font(font_sans_medium(12.5))
             .color(p.secondary),
     );
-
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(24));
 }
 
 /// Subtle celebratory sparkle burst rendered near the bottom-right when an action succeeds.
@@ -643,6 +627,7 @@ fn strip_sql_comments(sql: &str) -> String {
 
 /// Returns a warning reason if SQL looks destructive (DROP, TRUNCATE, DELETE/UPDATE without WHERE).
 pub fn destructive_sql_reason(sql: &str) -> Option<&'static str> {
+    let t = crate::i18n::tr();
     let cleaned = strip_sql_comments(sql);
     let upper = cleaned
         .split_whitespace()
@@ -650,21 +635,21 @@ pub fn destructive_sql_reason(sql: &str) -> Option<&'static str> {
         .join(" ")
         .to_ascii_uppercase();
     if upper.contains("DROP TABLE") || upper.contains("DROP DATABASE") || upper.contains("DROP SCHEMA") {
-        Some("Perintah DROP dapat menghapus objek database secara permanen.")
+        Some(t.danger_drop)
     } else if upper.contains("TRUNCATE ") {
-        Some("Perintah TRUNCATE akan mengosongkan seluruh isi tabel.")
+        Some(t.danger_truncate)
     } else if upper
         .split(';')
         .map(str::trim)
         .any(|stmt| stmt.starts_with("DELETE ") && !stmt.contains(" WHERE "))
     {
-        Some("DELETE tanpa WHERE akan menghapus SEMUA baris di tabel.")
+        Some(t.danger_delete_all)
     } else if upper
         .split(';')
         .map(str::trim)
         .any(|stmt| stmt.starts_with("UPDATE ") && !stmt.contains(" WHERE "))
     {
-        Some("UPDATE tanpa WHERE akan mengubah SEMUA baris di tabel.")
+        Some(t.danger_update_all)
     } else {
         None
     }
@@ -762,7 +747,7 @@ pub fn show_confirm_modal(
                         if crate::theme::primary_button(ui, confirm_label).clicked() {
                             decision = Some(true);
                         }
-                        if crate::theme::secondary_button(ui, "Batalkan").clicked() {
+                        if crate::theme::secondary_button(ui, crate::i18n::tr().discard).clicked() {
                             decision = Some(false);
                         }
                     });
@@ -882,7 +867,7 @@ pub fn show_destructive_sql_modal(
                 .show(ui, |ui| {
                     ui.set_width(440.0);
                     ui.label(
-                        egui::RichText::new("⚠ Konfirmasi Query Berbahaya")
+                        egui::RichText::new(crate::i18n::tr().danger_title)
                             .font(font_sans_semibold(15.5))
                             .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
                     );
@@ -909,10 +894,12 @@ pub fn show_destructive_sql_modal(
                     ui.add_space(14.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if crate::theme::primary_button(ui, "Tetap Jalankan").clicked() {
+                        if crate::theme::primary_button(ui, crate::i18n::tr().danger_run_anyway)
+                            .clicked()
+                        {
                             decision = Some(true);
                         }
-                        if crate::theme::secondary_button(ui, "Batalkan").clicked() {
+                        if crate::theme::secondary_button(ui, crate::i18n::tr().discard).clicked() {
                             decision = Some(false);
                         }
                     });
@@ -1011,9 +998,10 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
                 .inner_margin(egui::Margin::symmetric(20, 16))
                 .show(ui, |ui| {
                     ui.set_width(380.0);
+                    let t = crate::i18n::tr();
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Shortcut Keyboard")
+                            egui::RichText::new(t.pal_shortcuts)
                                 .font(font_sans_semibold(15.0))
                                 .color(p.text),
                         );
@@ -1025,16 +1013,16 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
                     });
                     ui.add_space(10.0);
                     for (keys, desc) in [
-                        ("Cmd+K", "Buka Command Palette"),
-                        ("Cmd+P", "Cari tabel di sidebar"),
-                        ("Cmd+E", "Buka SQL Editor"),
-                        ("Cmd+N", "Buka halaman Koneksi"),
-                        ("Cmd+R", "Refresh tabel aktif"),
-                        ("Cmd+S", "Commit perubahan staging"),
-                        ("Cmd+Enter", "Jalankan query SQL"),
-                        ("Cmd+/", "Tampilkan cheat-sheet ini"),
-                        ("Double-Click", "Edit nilai sel inline"),
-                        ("Right-Click", "Salin nilai sel + toast"),
+                        ("Cmd+K", t.sc_palette),
+                        ("Cmd+P", t.sc_search_tables),
+                        ("Cmd+E", t.sc_sql_editor),
+                        ("Cmd+N", t.sc_connections),
+                        ("Cmd+R", t.sc_refresh),
+                        ("Cmd+S", t.sc_commit),
+                        ("Cmd+Enter", t.sc_run_sql),
+                        ("Cmd+/", t.sc_cheatsheet),
+                        ("Double-Click", t.sc_edit_cell),
+                        ("Right-Click", t.sc_copy_cell),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -1063,6 +1051,137 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
     }
 }
 
+/// Renders a TablePlus-style horizontal tab strip for all open live connections.
+/// Allows instant switching between connections without disconnecting and a `+` button to open another.
+pub fn show_connection_tabs(app: &mut crate::app::DbClientApp, ui: &mut egui::Ui) {
+    if app.open_connections.is_empty() {
+        return;
+    }
+    let p = palette();
+    let neo = is_neo();
+    let open_ids = app.open_connections.clone();
+    let active_id = app.active_connection_id.clone();
+
+    let mut switch_to: Option<String> = None;
+    let mut close_id: Option<String> = None;
+    let mut open_new = false;
+
+    egui::Panel::top("open_connection_tabs")
+        .exact_size(28.0)
+        .frame(
+            egui::Frame::NONE
+                .fill(p.sidebar)
+                .stroke(Stroke::new(crate::theme::border_width(), p.border))
+                .inner_margin(egui::Margin::symmetric(8, 0)),
+        )
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("open_conn_tabs_scroll")
+                .show(ui, |ui| {
+                    ui.horizontal_centered(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for cid in &open_ids {
+                            let Some(cfg) = app.connections.iter().find(|c| &c.id == cid) else {
+                                continue;
+                            };
+                            let is_active = cid == &active_id;
+                            let dirty = app.pending_count_for_conn(cid) > 0;
+                            let env_c = env_accent_color(cfg.environment);
+
+                            let fill = if is_active {
+                                p.bg
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let stroke_c = if is_active {
+                                if neo { p.border } else { env_c }
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            let resp = egui::Frame::NONE
+                                .fill(fill)
+                                .stroke(Stroke::new(if is_active { 1.0 } else { 0.0 }, stroke_c))
+                                .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (dot_r, _) = ui.allocate_exact_size(
+                                            Vec2::splat(7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot_r.center(), 3.2, env_c);
+
+                                        let label = if dirty {
+                                            format!("{} •", cfg.name)
+                                        } else {
+                                            cfg.name.clone()
+                                        };
+                                        let txt_resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label)
+                                                    .font(if is_active {
+                                                        font_sans_semibold(11.5)
+                                                    } else {
+                                                        font_sans_medium(11.5)
+                                                    })
+                                                    .color(if is_active { p.text } else { p.secondary }),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        if txt_resp.clicked() {
+                                            switch_to = Some(cid.clone());
+                                        }
+
+                                        let x_resp = ui
+                                            .add(
+                                                egui::Label::new(
+                                                    egui::RichText::new("×")
+                                                        .font(font_sans_semibold(12.0))
+                                                        .color(p.muted),
+                                                )
+                                                .sense(egui::Sense::click()),
+                                            )
+                                            .on_hover_text("Close connection");
+                                        if x_resp.clicked() {
+                                            close_id = Some(cid.clone());
+                                        }
+                                    });
+                                })
+                                .response;
+                            if resp.clicked() && close_id.is_none() {
+                                switch_to = Some(cid.clone());
+                            }
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("+")
+                                        .font(font_sans_semibold(13.0))
+                                        .color(p.secondary),
+                                )
+                                .frame(false)
+                                .min_size(Vec2::new(22.0, 20.0)),
+                            )
+                            .on_hover_text("Open another connection")
+                            .clicked()
+                        {
+                            open_new = true;
+                        }
+                    });
+                });
+        });
+
+    if let Some(cid) = close_id {
+        app.request_close_connection(&cid);
+    } else if let Some(cid) = switch_to {
+        app.switch_to_connection(&cid);
+    } else if open_new {
+        app.set_screen(crate::app::Screen::Connections);
+    }
+}
+
 /// Formats rows and columns as RFC-4180 CSV text.
 pub fn format_csv(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -> String {
     fn escape_csv(val: &str) -> String {
@@ -1086,6 +1205,38 @@ pub fn format_csv(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -
             .join(",");
         out.push_str(&line);
         out.push('\n');
+    }
+    out
+}
+
+/// Formats rows and columns as a GitHub-flavored Markdown table.
+pub fn format_markdown(columns: &[crate::driver::ColumnInfo], rows: &[Vec<String>]) -> String {
+    fn escape_md(val: &str) -> String {
+        val.replace('|', "\\|")
+            .replace("\r\n", "<br>")
+            .replace('\n', "<br>")
+            .replace('\r', "<br>")
+    }
+    if columns.is_empty() {
+        return String::new();
+    }
+    let header = columns
+        .iter()
+        .map(|c| escape_md(&c.name))
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let sep = columns
+        .iter()
+        .map(|_| "---")
+        .collect::<Vec<_>>()
+        .join(" | ");
+    let mut out = format!("| {header} |\n| {sep} |\n");
+    for row in rows {
+        let cells = (0..columns.len())
+            .map(|idx| escape_md(row.get(idx).map(String::as_str).unwrap_or("")))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        out.push_str(&format!("| {cells} |\n"));
     }
     out
 }

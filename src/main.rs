@@ -5,7 +5,8 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("DB Client")
             .with_inner_size([1360.0, 840.0])
-            .with_min_inner_size([960.0, 620.0]),
+            .with_min_inner_size([960.0, 620.0])
+            .with_transparent(true),
         ..Default::default()
     };
 

@@ -2,18 +2,23 @@ use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke
 
 use crate::app::{ConnFeedback, DbClientApp, Screen};
 use crate::driver::{DbKind, Environment};
+use crate::i18n;
 use crate::theme::{
     border_width, control_h, density_toggle_button, env_badge, font, font_mono, font_sans_medium,
-    font_sans_semibold, is_neo, link_button, palette, primary_button_busy, secondary_button,
-    secondary_button_sized, size, stroke, theme_toggle_button, truncate_text,
+    font_sans_semibold, is_neo, lang_toggle_button, link_button, palette, primary_button_busy,
+    secondary_button, secondary_button_sized, size, stroke, theme_toggle_button, truncate_text,
 };
 use crate::ui::fx;
 
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
+    let t = i18n::tr();
     let p = palette();
     let neo = is_neo();
     let bw = border_width();
     let ctx = ui.ctx().clone();
+
+    // TablePlus-style open connection tab strip (shown when at least one DB is open)
+    fx::show_connection_tabs(app, ui);
 
     // Saved connections sidebar (TablePlus-inspired scannable list with isolated actions)
     egui::Panel::left("connections_sidebar")
@@ -27,13 +32,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         )
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                if app.is_live_connection && link_button(ui, "‹ Kembali").clicked() {
+                if app.is_live_connection && link_button(ui, t.back).clicked() {
                     app.set_screen(Screen::DataGrid);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     theme_toggle_button(ui);
                     density_toggle_button(ui);
+                    lang_toggle_button(ui);
                 });
             });
             ui.add_space(12.0);
@@ -46,7 +52,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 if secondary_button_sized(ui, "+", control_h(), control_h())
-                    .on_hover_text("Koneksi baru")
+                    .on_hover_text(t.new_connection_hover)
                     .clicked()
                 {
                     app.cancel_edit_connection();
@@ -54,7 +60,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 let search_w = (ui.available_width()).max(80.0);
                 ui.add(
                     TextEdit::singleline(&mut search_query)
-                        .hint_text("Cari koneksi...")
+                        .hint_text(t.search_connections_hint)
                         .font(font_sans_medium(font::SMALL))
                         .desired_width(search_w)
                         .min_size(Vec2::new(search_w, control_h()))
@@ -67,7 +73,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
             ui.add_space(10.0);
             ui.label(
-                RichText::new("Koneksi tersimpan")
+                RichText::new(t.saved_connections)
                     .font(font_sans_semibold(font::SMALL))
                     .color(p.secondary),
             );
@@ -88,13 +94,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
             if app.connections.is_empty() {
                 ui.label(
-                    RichText::new("Belum ada koneksi tersimpan.\nTambahkan koneksi baru di kanan.")
+                    RichText::new(t.no_saved_connections)
                         .font(font_sans_medium(font::BODY))
                         .color(p.muted),
                 );
             } else if conns.is_empty() {
                 ui.label(
-                    RichText::new("Tidak ada koneksi yang cocok.")
+                    RichText::new(t.no_matching_connections)
                         .font(font_sans_medium(font::SMALL))
                         .color(p.muted),
                 );
@@ -217,25 +223,25 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                         Sense::click(),
                                     )
                                     .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                    .on_hover_text("Double-click untuk hubungkan · Klik kanan untuk menu");
+                                    .on_hover_text(t.conn_card_hover);
 
                                 if info_interact.double_clicked() && !app.conn_busy {
                                     connect_now = true;
                                 }
                                 info_interact.context_menu(|ui| {
                                     if ui
-                                        .add_enabled(!app.conn_busy, egui::Button::new("Hubungkan"))
+                                        .add_enabled(!app.conn_busy, egui::Button::new(t.connect))
                                         .clicked()
                                     {
                                         connect_now = true;
                                         ui.close();
                                     }
-                                    if ui.button("Edit").clicked() {
+                                    if ui.button(t.edit).clicked() {
                                         edit_conn = Some(conn.clone());
                                         ui.close();
                                     }
                                     ui.separator();
-                                    if ui.button("Hapus").clicked() {
+                                    if ui.button(t.delete).clicked() {
                                         delete_conn_id = Some(conn.id.clone());
                                         ui.close();
                                     }
@@ -250,7 +256,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                         .add_enabled_ui(!app.conn_busy, |ui| {
                                             secondary_button_sized(
                                                 ui,
-                                                "Hubungkan",
+                                                t.connect,
                                                 0.0,
                                                 control_h() - 2.0,
                                             )
@@ -260,10 +266,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     {
                                         connect_now = true;
                                     }
-                                    if link_button(ui, "Edit").clicked() {
+                                    if link_button(ui, t.edit).clicked() {
                                         edit_conn = Some(conn.clone());
                                     }
-                                    if link_button(ui, "Hapus").clicked() {
+                                    if link_button(ui, t.delete).clicked() {
                                         delete_conn_id = Some(conn.id.clone());
                                     }
                                 });
@@ -294,9 +300,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     Layout::top_down(Align::LEFT),
                     |ui| {
                         let title = if app.editing_conn_id.is_some() {
-                            format!("Edit koneksi {}", app.conn_form.kind.label())
+                            i18n::edit_conn_title(app.conn_form.kind.label())
                         } else {
-                            format!("Koneksi {} baru", app.conn_form.kind.label())
+                            i18n::new_conn_title(app.conn_form.kind.label())
                         };
                         ui.label(
                             RichText::new(title)
@@ -306,7 +312,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         ui.add_space(12.0);
 
                         // Paste connection URL quick-fill (postgres:// or mysql://)
-                        form_label(ui, "Import dari URL (opsional)");
+                        form_label(ui, t.import_from_url);
                         ui.horizontal(|ui| {
                             ui.add(
                                 TextEdit::singleline(&mut app.conn_url_input)
@@ -317,7 +323,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     .align(egui::Align2::LEFT_CENTER)
                                     .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                             );
-                            if secondary_button(ui, "Isi").clicked() {
+                            if secondary_button(ui, t.fill).clicked() {
                                 if let Some((kind, host, port, db, user, pass)) =
                                     fx::parse_connection_url(&app.conn_url_input)
                                 {
@@ -331,18 +337,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     app.conn_form.username = user;
                                     app.conn_form.password = pass;
                                     app.conn_url_input.clear();
-                                    app.show_toast("URL berhasil diparsing ke form!", false);
+                                    app.show_toast(t.url_parsed_toast, false);
                                 } else {
-                                    app.show_toast(
-                                        "Format URL harus postgres:// atau mysql://",
-                                        true,
-                                    );
+                                    app.show_toast(t.url_invalid_toast, true);
                                 }
                             }
                         });
                         ui.add_space(14.0);
 
-                        form_label(ui, "Database Engine");
+                        form_label(ui, t.database_engine);
                         ui.add_space(2.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
@@ -427,10 +430,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         });
                         ui.add_space(14.0);
 
-                        form_label(ui, "Nama");
+                        form_label(ui, t.name);
                         ui.add(
                             TextEdit::singleline(&mut app.conn_form.name)
-                                .hint_text("toko_lokal")
+                                .hint_text("my_local_db")
                                 .font(font_mono(font::MONO))
                                 .desired_width(f32::INFINITY)
                                 .min_size(Vec2::new(0.0, control_h() + 4.0))
@@ -441,7 +444,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                form_label(ui, "Host");
+                                form_label(ui, t.host);
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.host)
                                         .font(font_mono(font::MONO))
@@ -453,7 +456,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             });
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
-                                form_label(ui, "Port");
+                                form_label(ui, t.port);
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.port)
                                         .font(font_mono(font::MONO))
@@ -466,7 +469,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         });
                         ui.add_space(12.0);
 
-                        form_label(ui, "Database");
+                        form_label(ui, t.database);
                         ui.add(
                             TextEdit::singleline(&mut app.conn_form.database)
                                 .font(font_mono(font::MONO))
@@ -479,7 +482,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
-                                form_label(ui, "User");
+                                form_label(ui, t.user);
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.username)
                                         .font(font_mono(font::MONO))
@@ -491,11 +494,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             });
                             ui.add_space(10.0);
                             ui.vertical(|ui| {
-                                form_label(ui, "Password");
+                                form_label(ui, t.password);
                                 ui.add(
                                     TextEdit::singleline(&mut app.conn_form.password)
                                         .password(true)
-                                        .hint_text("Disimpan di Keychain")
+                                        .hint_text(t.password_keychain_hint)
                                         .font(font_mono(font::MONO))
                                         .desired_width(240.0)
                                         .min_size(Vec2::new(240.0, control_h() + 4.0))
@@ -506,7 +509,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         });
                         ui.add_space(16.0);
 
-                        form_label(ui, "Lingkungan");
+                        form_label(ui, t.environment);
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 20.0;
@@ -523,7 +526,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             ui.radio_value(
                                 &mut app.conn_form.environment,
                                 Environment::Production,
-                                "production (read-only)",
+                                t.env_prod_readonly,
                             );
                         });
 
@@ -575,9 +578,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let save_label = if app.conn_busy {
-                                "Menghubungkan..."
+                                t.connecting
                             } else {
-                                "Simpan dan hubungkan"
+                                t.save_and_connect
                             };
                             if primary_button_busy(ui, save_label, app.conn_busy).clicked()
                                 && !app.conn_busy
@@ -585,11 +588,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 app.start_save_and_connect(ctx.clone());
                             }
                             ui.add_enabled_ui(!app.conn_busy, |ui| {
-                                if secondary_button(ui, "Tes koneksi").clicked() {
+                                if secondary_button(ui, t.test_connection).clicked() {
                                     app.start_test_connection(ctx.clone());
                                 }
                                 if app.editing_conn_id.is_some()
-                                    && secondary_button(ui, "Batal Edit").clicked()
+                                    && secondary_button(ui, t.cancel_edit).clicked()
                                 {
                                     app.cancel_edit_connection();
                                 }

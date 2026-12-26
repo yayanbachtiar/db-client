@@ -5,11 +5,12 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{DbClientApp, Screen};
+use crate::i18n;
 use crate::theme::{
     bar_h, border_width, control_h, density_toggle_button, font, font_mono, font_mono_medium,
-    font_sans_medium, font_sans_semibold, is_neo, link_button, palette, primary_button_busy,
-    row_h, secondary_button, secondary_button_sized, shortcut_label, size, stroke,
-    theme_toggle_button,
+    font_sans_medium, font_sans_semibold, is_neo, lang_toggle_button, link_button, palette,
+    primary_button_busy, row_h, secondary_button, secondary_button_sized, shortcut_label, size,
+    stroke, theme_toggle_button,
 };
 use crate::ui::fx;
 
@@ -138,6 +139,7 @@ pub fn highlight_sql(text: &str) -> LayoutJob {
 }
 
 pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
+    let t = i18n::tr();
     let p = palette();
     let _neo = is_neo();
     let bw = border_width();
@@ -160,6 +162,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
     let active_title = app.active_sql_tab().title.clone();
     let is_running = app.active_sql_tab().running;
 
+    // TablePlus-style open connection tab strip
+    fx::show_connection_tabs(app, ui);
+
     // Header bar
     egui::Panel::top("sql_header")
         .exact_size(bar_h())
@@ -173,7 +178,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             fx::env_accent_strip(ui, env, is_running);
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                if link_button(ui, "‹ Data grid").clicked() {
+                if link_button(ui, t.data_grid).clicked() {
                     app.set_screen(Screen::DataGrid);
                 }
                 if let Some(conn) = &conn_opt {
@@ -191,15 +196,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     );
                     if conn.environment.is_read_only() {
                         let lbl = if app.prod_write_unlocked {
-                            "WRITE UNLOCKED"
+                            t.write_unlocked
                         } else {
-                            "read-only"
+                            t.read_only
                         };
                         if secondary_button_sized(ui, lbl, 0.0, control_h() - 2.0)
                             .on_hover_text(if app.prod_write_unlocked {
-                                "Klik untuk mengunci kembali ke read-only"
+                                t.write_unlock_hover_lock
                             } else {
-                                "Klik untuk membuka akses write sementara (verifikasi Keychain)"
+                                t.write_unlock_hover_open
                             })
                             .clicked()
                         {
@@ -216,34 +221,37 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let label = if is_running {
-                        "Menjalankan...".to_string()
+                        t.running_ellipsis.to_string()
                     } else {
-                        format!("Jalankan {}", shortcut_label("Enter"))
+                        i18n::run_shortcut_label(&shortcut_label("Enter"))
                     };
                     if primary_button_busy(ui, &label, is_running).clicked() && !is_running {
                         app.run_sql_editor(&ctx);
                     }
-                    if secondary_button(ui, "Format").clicked() {
+                    if secondary_button(ui, t.format).clicked() {
                         let formatted = fx::format_sql(&app.active_sql_tab().sql);
                         app.active_sql_tab_mut().sql = formatted;
-                        app.show_toast("SQL diformat", false);
+                        app.show_toast(t.sql_formatted_toast, false);
                     }
-                    if secondary_button(ui, "Duplikat Tab").clicked() {
+                    if secondary_button(ui, t.duplicate_tab).clicked() {
                         app.duplicate_active_sql_tab();
                     }
-                    if secondary_button(ui, "Kosongkan").clicked() {
+                    if secondary_button(ui, t.clear_editor).clicked() {
                         app.active_sql_tab_mut().sql.clear();
                     }
+                    lang_toggle_button(ui);
                     density_toggle_button(ui);
                     theme_toggle_button(ui);
-                    if link_button(ui, "Putus").clicked() {
+                    if link_button(ui, t.disconnect).clicked() {
                         app.request_disconnect();
                     }
-                    if link_button(ui, &format!("Koneksi {}", shortcut_label("N"))).clicked() {
+                    if link_button(ui, &format!("{} {}", t.connections, shortcut_label("N")))
+                        .clicked()
+                    {
                         app.set_screen(Screen::Connections);
                     }
                     if secondary_button_sized(ui, &shortcut_label("K"), 64.0, control_h())
-                        .on_hover_text("Buka Command Palette")
+                        .on_hover_text(t.open_command_palette)
                         .clicked()
                     {
                         app.toggle_palette();
@@ -265,7 +273,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             // Bookmark / Saved Queries section
             ui.label(
-                RichText::new("Tersimpan")
+                RichText::new(t.saved_queries)
                     .font(font_sans_semibold(font::BODY))
                     .color(p.text),
             );
@@ -273,14 +281,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             ui.horizontal(|ui| {
                 ui.add(
                     TextEdit::singleline(&mut app.save_query_name)
-                        .hint_text("Nama bookmark...")
+                        .hint_text(t.bookmark_name_hint)
                         .font(font_mono(font::SMALL))
                         .desired_width(160.0)
                         .min_size(Vec2::new(160.0, control_h()))
                         .align(egui::Align2::LEFT_CENTER)
                         .margin(Margin::symmetric(size::PAD_X as i8, 0)),
                 );
-                if secondary_button(ui, "Simpan").clicked() {
+                if secondary_button(ui, t.save).clicked() {
                     app.save_current_query();
                 }
             });
@@ -308,13 +316,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Riwayat")
+                    RichText::new(t.history)
                         .font(font_sans_semibold(13.0))
                         .color(p.text),
                 );
                 if !app.sql_history.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if link_button(ui, "Bersihkan").clicked() {
+                        if link_button(ui, t.clear).clicked() {
                             app.clear_sql_history();
                         }
                     });
@@ -323,7 +331,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             ui.add(
                 TextEdit::singleline(&mut app.sql_history_search)
-                    .hint_text("Cari riwayat...")
+                    .hint_text(t.search_history_hint)
                     .font(font_mono(11.5))
                     .desired_width(f32::INFINITY)
                     .margin(Margin::symmetric(8, 5)),
@@ -340,9 +348,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             if items.is_empty() {
                 ui.label(
                     RichText::new(if hq.is_empty() {
-                        "Belum ada riwayat query."
+                        t.no_history_yet
                     } else {
-                        "Tidak ada riwayat cocok."
+                        t.no_matching_history
                     })
                     .font(font_sans_medium(12.0))
                     .color(p.muted),
@@ -384,7 +392,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     ui.add_space(4.0);
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
-                                            RichText::new("Gunakan ›")
+                                            RichText::new(t.use_query)
                                                 .font(font_sans_medium(10.5))
                                                 .color(Color32::from_rgba_unmultiplied(
                                                     0x1f,
@@ -540,7 +548,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
                             resp.context_menu(|ui| {
                                 if ui
-                                    .add_enabled(can_close, egui::Button::new("Close Tab"))
+                                    .add_enabled(can_close, egui::Button::new(t.close_tab))
                                     .clicked()
                                 {
                                     close_id = Some(id);
@@ -549,7 +557,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 if ui
                                     .add_enabled(
                                         total_sql_tabs > 1,
-                                        egui::Button::new("Close Others"),
+                                        egui::Button::new(t.close_others),
                                     )
                                     .clicked()
                                 {
@@ -559,7 +567,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 if ui
                                     .add_enabled(
                                         tab_idx + 1 < total_sql_tabs,
-                                        egui::Button::new("Close to the Right"),
+                                        egui::Button::new(t.close_to_right),
                                     )
                                     .clicked()
                                 {
@@ -569,7 +577,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 if ui
                                     .add_enabled(
                                         tab_idx > 0,
-                                        egui::Button::new("Close to the Left"),
+                                        egui::Button::new(t.close_to_left),
                                     )
                                     .clicked()
                                 {
@@ -647,7 +655,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            RichText::new("Snippet:")
+                            RichText::new(t.snippet_label)
                                 .font(font_sans_semibold(11.0))
                                 .color(p.secondary),
                         );
@@ -682,7 +690,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         for (lbl, sql) in snippets {
                             if link_button(ui, lbl).clicked() {
                                 app.active_sql_tab_mut().sql = sql;
-                                app.show_toast(format!("Snippet {lbl} dimasukkan"), false);
+                                app.show_toast(i18n::snippet_inserted_toast(lbl), false);
                             }
                         }
                     });
@@ -799,7 +807,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(7)
                                 .font(font_mono(13.0))
-                                .hint_text("Tulis query SQL di sini... (Alt+Space / Ctrl+Space untuk autocomplete)")
+                                .hint_text(t.sql_editor_hint)
                                 .layouter(&mut layouter)
                                 .show(ui);
                             editor_output_opt = Some(out);
@@ -1030,13 +1038,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             fx::inline_spinner(ui, 14.0, p.accent);
                         }
                         let status = if running {
-                            "Menjalankan query...".to_string()
+                            t.running_query.to_string()
                         } else if error_msg.is_some() {
-                            "Query gagal".to_string()
+                            t.query_failed.to_string()
                         } else if is_live {
-                            format!("Hasil: {row_count} baris")
+                            i18n::results_rows(row_count)
                         } else {
-                            "Siap menjalankan query".to_string()
+                            t.ready_to_run.to_string()
                         };
                         ui.label(
                             RichText::new(status)
@@ -1086,12 +1094,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     );
                                 });
                             let sql_log_lbl = if app.show_query_log {
-                                "Hide Query"
+                                t.hide_query
                             } else {
-                                "Show Query"
+                                t.show_query
                             };
                             if secondary_button_sized(ui, sql_log_lbl, 0.0, control_h() - 2.0)
-                                .on_hover_text("Tampilkan/sembunyikan log query terakhir")
+                                .on_hover_text(t.show_query_log_hover)
                                 .clicked()
                             {
                                 app.show_query_log = !app.show_query_log;
@@ -1104,22 +1112,20 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                         &app.active_table
                                     };
                                     ctx.copy_text(fx::format_sql_inserts(tbl, &cols, &rows));
-                                    app.show_toast(
-                                        format!("{} INSERT SQL disalin", rows.len()),
-                                        false,
-                                    );
+                                    app.show_toast(i18n::copied_sql_toast(rows.len()), false);
                                 }
                                 if link_button(ui, "JSON").clicked() {
                                     ctx.copy_text(fx::format_json(&cols, &rows));
-                                    app.show_toast(
-                                        format!("{} baris disalin sebagai JSON", rows.len()),
-                                        false,
-                                    );
+                                    app.show_toast(i18n::copied_json_toast(rows.len()), false);
                                 }
                                 if link_button(ui, "CSV").clicked() {
                                     ctx.copy_text(fx::format_csv(&cols, &rows));
+                                    app.show_toast(i18n::copied_csv_toast(rows.len()), false);
+                                }
+                                if link_button(ui, "MD").clicked() {
+                                    ctx.copy_text(fx::format_markdown(&cols, &rows));
                                     app.show_toast(
-                                        format!("{} baris disalin sebagai CSV", rows.len()),
+                                        format!("Copied {} rows as Markdown", rows.len()),
                                         false,
                                     );
                                 }
@@ -1158,8 +1164,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         ui.add_space(48.0);
                         fx::animated_empty_hero(
                             ui,
-                            "Belum ada hasil query",
-                            "Tulis SQL lalu tekan Jalankan untuk melihat hasilnya.",
+                            t.no_query_results_title,
+                            t.no_query_results_subtitle,
                             "SQL",
                         );
                     });
@@ -1286,7 +1292,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                         } else {
                                             val.to_string()
                                         };
-                                        copied_toast = Some(format!("Disalin: {preview}"));
+                                        copied_toast = Some(i18n::copied_value_toast(&preview));
                                     }
                                 });
                                 ui.painter().hline(
@@ -1315,6 +1321,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
 /// Reusable TablePlus-style collapsible Query Log drawer (timestamp, latency, size, highlighted SQL).
 pub fn show_query_log_drawer(app: &mut DbClientApp, ui: &mut egui::Ui) {
+    let t = i18n::tr();
     let p = palette();
     let bw = border_width();
     let ctx = ui.ctx().clone();
@@ -1340,14 +1347,14 @@ pub fn show_query_log_drawer(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     if link_button(ui, "×").clicked() {
                         app.show_query_log = false;
                     }
-                    if link_button(ui, "Clear").clicked() {
+                    if link_button(ui, t.clear).clicked() {
                         app.query_log.clear();
                     }
                     if let Some(latest) = app.query_log.first()
-                        && link_button(ui, "Copy Latest").clicked()
+                        && link_button(ui, t.copy_latest).clicked()
                     {
                         ctx.copy_text(latest.sql.clone());
-                        app.show_toast("Query terakhir disalin", false);
+                        app.show_toast(t.copied_latest_query, false);
                     }
                 });
             });
@@ -1357,7 +1364,7 @@ pub fn show_query_log_drawer(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 .show(ui, |ui| {
                     if app.query_log.is_empty() {
                         ui.label(
-                            RichText::new("Belum ada query yang dieksekusi pada sesi ini.")
+                            RichText::new(t.query_log_empty)
                                 .font(font_mono(font::SMALL))
                                 .color(p.muted),
                         );
@@ -1370,11 +1377,11 @@ pub fn show_query_log_drawer(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             };
                             ui.label(
                                 RichText::new(format!(
-                                    "-- {} · {} ms · {} · {} baris",
+                                    "-- {} · {} ms · {} · {}",
                                     entry.timestamp,
                                     entry.execution_ms,
                                     crate::telemetry::format_bytes(entry.payload_bytes),
-                                    entry.row_count
+                                    i18n::rows_count(entry.row_count)
                                 ))
                                 .font(font_mono(font::SMALL))
                                 .color(status_color),

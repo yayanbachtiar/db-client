@@ -4,16 +4,19 @@ use egui::{
 use egui_extras::{Column, TableBuilder};
 
 use crate::app::{DbClientApp, GridViewMode, Screen};
+use crate::i18n;
 use crate::mock::{FilterChip, FilterOp, PendingEdit};
 use crate::theme::{
     bar_h, border_width, control_h, control_h_sm, density_toggle_button, draw_chevron_down,
     env_badge, font, font_mono, font_mono_medium, font_sans_medium, font_sans_semibold, is_neo,
-    link_button, palette, primary_button, row_h, secondary_button, secondary_button_sized,
-    shortcut_label, sidebar_row_h, size, stroke, theme_toggle_button, truncate_text,
+    lang_toggle_button, link_button, palette, primary_button, row_h, secondary_button,
+    secondary_button_sized, shortcut_label, sidebar_row_h, size, stroke, theme_toggle_button,
+    truncate_text,
 };
 use crate::ui::fx;
 
 pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
+    let t = i18n::tr();
     let p = palette();
     let neo = is_neo();
     let bw = border_width();
@@ -37,6 +40,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
         .as_ref()
         .map(|c| c.environment)
         .unwrap_or(crate::driver::Environment::Local);
+
+    // TablePlus-style open connection tab strip
+    fx::show_connection_tabs(app, ui);
 
     // Top header bar
     egui::Panel::top("grid_header")
@@ -77,15 +83,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     env_badge(ui, conn.environment);
                     if is_read_only {
                         let lbl = if app.prod_write_unlocked {
-                            "WRITE UNLOCKED"
+                            t.write_unlocked
                         } else {
-                            "read-only"
+                            t.read_only
                         };
                         if secondary_button_sized(ui, lbl, 0.0, control_h() - 2.0)
                             .on_hover_text(if app.prod_write_unlocked {
-                                "Klik untuk mengunci kembali ke read-only"
+                                t.write_unlock_hover_lock
                             } else {
-                                "Klik untuk membuka akses write sementara (verifikasi Keychain)"
+                                t.write_unlock_hover_open
                             })
                             .clicked()
                         {
@@ -100,7 +106,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             .color(p.text),
                     );
                     ui.label(
-                        RichText::new("Belum terhubung")
+                        RichText::new(t.not_connected)
                             .font(font_sans_medium(font::SMALL))
                             .color(p.muted),
                     );
@@ -109,26 +115,31 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if secondary_button_sized(ui, "?", control_h(), control_h())
-                        .on_hover_text("Shortcut keyboard")
+                        .on_hover_text(t.keyboard_shortcuts)
                         .clicked()
                     {
                         app.show_shortcuts_modal = !app.show_shortcuts_modal;
                     }
+                    lang_toggle_button(ui);
                     density_toggle_button(ui);
                     theme_toggle_button(ui);
                     if secondary_button_sized(ui, &shortcut_label("K"), 64.0, control_h())
-                        .on_hover_text("Buka Command Palette")
+                        .on_hover_text(t.open_command_palette)
                         .clicked()
                     {
                         app.toggle_palette();
                     }
-                    if link_button(ui, "Putus").clicked() {
+                    if link_button(ui, t.disconnect).clicked() {
                         app.request_disconnect();
                     }
-                    if link_button(ui, &format!("Koneksi {}", shortcut_label("N"))).clicked() {
+                    if link_button(ui, &format!("{} {}", t.connections, shortcut_label("N")))
+                        .clicked()
+                    {
                         app.set_screen(Screen::Connections);
                     }
-                    if link_button(ui, &format!("SQL editor {}", shortcut_label("E"))).clicked() {
+                    if link_button(ui, &format!("{} {}", t.sql_editor, shortcut_label("E")))
+                        .clicked()
+                    {
                         app.set_screen(Screen::SqlEditor);
                     }
                 });
@@ -149,7 +160,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             let search_id = Id::unique("table_search_input");
             let search_edit = TextEdit::singleline(&mut app.table_search)
                 .id(search_id)
-                .hint_text(format!("Cari tabel ({})", shortcut_label("P")))
+                .hint_text(i18n::search_table_hint(&shortcut_label("P")))
                 .font(font_sans_medium(font::SMALL))
                 .desired_width(f32::INFINITY)
                 .min_size(Vec2::new(0.0, control_h()))
@@ -168,7 +179,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     fx::inline_spinner(ui, 16.0, p.accent);
                     ui.label(
-                        RichText::new("Memuat schema & tabel...")
+                        RichText::new(t.loading_schema)
                             .font(font_sans_medium(12.0))
                             .color(p.secondary),
                     );
@@ -186,25 +197,42 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new(if app.is_live_connection {
-                                "Tabel tidak ditemukan"
+                                t.no_tables_found
                             } else {
-                                "Belum ada tabel. Hubungkan ke database dulu."
+                                t.no_tables_disconnected
                             })
                             .font(font_sans_medium(12.0))
                             .color(p.muted),
                         );
                     }
-                    for (schema, schema_tables) in groups {
+                    let pinned_tables: Vec<crate::driver::TableInfo> = groups
+                        .iter()
+                        .flat_map(|(_, list)| list.iter())
+                        .filter(|tbl| app.is_table_pinned(&tbl.schema, &tbl.name))
+                        .cloned()
+                        .collect();
+                    let render_groups: Vec<(String, Vec<crate::driver::TableInfo>, bool)> = {
+                        let mut v = Vec::new();
+                        if !pinned_tables.is_empty() {
+                            v.push(("★ Pinned".to_string(), pinned_tables, true));
+                        }
+                        for (schema, schema_tables) in groups {
+                            v.push((schema, schema_tables, false));
+                        }
+                        v
+                    };
+                    for (schema, schema_tables, is_pinned_section) in render_groups {
                         ui.label(
                             RichText::new(&schema)
                                 .font(font_sans_semibold(11.5))
-                                .color(p.secondary),
+                                .color(if is_pinned_section { p.accent } else { p.secondary }),
                         );
                         ui.add_space(4.0);
 
                         for tbl in schema_tables {
                             let active = tbl.name == app.active_table;
                             let has_dirty = app.is_table_dirty(&tbl.name);
+                            let pinned = app.is_table_pinned(&tbl.schema, &tbl.name);
                             let row_w = ui.available_width();
                             let (rect, resp) = ui.allocate_exact_size(
                                 Vec2::new(row_w, sidebar_row_h()),
@@ -216,13 +244,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                             let hover_t = fx::anim_bool(
                                 ui.ctx(),
-                                resp.id.with("tbl_hover"),
+                                resp.id.with(if is_pinned_section { "pin_hover" } else { "tbl_hover" }),
                                 resp.hovered() && !active,
                                 0.14,
                             );
                             let active_t = fx::anim_bool(
                                 ui.ctx(),
-                                resp.id.with("tbl_active"),
+                                resp.id.with(if is_pinned_section { "pin_active" } else { "tbl_active" }),
                                 active,
                                 0.16,
                             );
@@ -262,10 +290,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 active_t,
                             );
 
-                            let display_name = if tbl.has_primary_key {
+                            let base_name = if tbl.has_primary_key {
                                 tbl.name.clone()
                             } else {
                                 format!("{} (ro)", tbl.name)
+                            };
+                            let display_name = if pinned && !is_pinned_section {
+                                format!("★ {base_name}")
+                            } else {
+                                base_name
                             };
 
                             // Measure count column first so table name truncates cleanly without overlapping.
@@ -325,6 +358,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             if resp.clicked() {
                                 app.select_table(&tbl.name);
                             }
+                            resp.context_menu(|ui| {
+                                let lbl = if pinned { "Unpin Table" } else { "Pin Table" };
+                                if ui.button(lbl).clicked() {
+                                    app.toggle_pin_table(&tbl.schema, &tbl.name);
+                                    ui.close();
+                                }
+                            });
                         }
                         ui.add_space(6.0);
                     }
@@ -375,8 +415,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 2.0;
                             for (mode, lbl) in [
-                                (GridViewMode::Data, "Data"),
-                                (GridViewMode::Structure, "Structure"),
+                                (GridViewMode::Data, t.tab_data),
+                                (GridViewMode::Structure, t.tab_structure),
                             ] {
                                 let selected = app.grid_view_mode == mode;
                                 let btn = egui::Button::new(
@@ -409,7 +449,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                     if app.can_edit_active_table() {
                         ui.add_space(6.0);
-                        if secondary_button(ui, "+ Row").clicked() {
+                        if secondary_button(ui, t.add_row).clicked() {
                             app.start_add_row();
                         }
                     }
@@ -423,20 +463,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 }
 
                 let range_label = if !is_live {
-                    "Tidak terhubung".to_string()
+                    t.not_connected.to_string()
                 } else if shown_count == 0 {
-                    format!(
-                        "0 baris · {} ms · {}",
+                    i18n::rows_zero(
                         app.page_exec_ms,
-                        crate::telemetry::format_bytes(app.page_payload_bytes)
+                        &crate::telemetry::format_bytes(app.page_payload_bytes),
                     )
                 } else {
-                    format!(
-                        "{}–{} baris · {} ms · {}",
+                    i18n::rows_range(
                         start_idx + 1,
                         start_idx + shown_count,
                         app.page_exec_ms,
-                        crate::telemetry::format_bytes(app.page_payload_bytes)
+                        &crate::telemetry::format_bytes(app.page_payload_bytes),
                     )
                 };
                 ui.label(
@@ -447,12 +485,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 if is_live {
                     ui.add_space(6.0);
                     let q_lbl = if app.show_query_log {
-                        "Hide Query"
+                        t.hide_query
                     } else {
-                        "Show Query"
+                        t.show_query
                     };
                     if secondary_button_sized(ui, q_lbl, 0.0, control_h() - 2.0)
-                        .on_hover_text("Tampilkan/sembunyikan SQL query & statistik")
+                        .on_hover_text(t.show_query_log_hover)
                         .clicked()
                     {
                         app.show_query_log = !app.show_query_log;
@@ -479,9 +517,9 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         ui.add_enabled(enabled, btn)
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .on_hover_text(if glyph == "›" {
-                                "Halaman berikutnya"
+                                t.next_page
                             } else {
-                                "Halaman sebelumnya"
+                                t.prev_page
                             })
                             .clicked()
                     };
@@ -497,7 +535,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         .inner_margin(Margin::symmetric(6, 0))
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new(format!("Hal {}", app.page))
+                                RichText::new(i18n::page_label(app.page))
                                     .font(font_mono_medium(font::SMALL))
                                     .color(p.text),
                             );
@@ -519,12 +557,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     // Rows-per-page dropdown (clean ascending options)
                     let mut next_sz = app.page_size;
                     egui::ComboBox::from_id_salt("footer_page_size")
-                        .selected_text(format!("{} / hal", app.page_size))
+                        .selected_text(i18n::per_page_label(app.page_size))
                         .width(76.0)
                         .height(control_h())
                         .show_ui(ui, |ui| {
                             for sz in [25usize, 50, 100] {
-                                ui.selectable_value(&mut next_sz, sz, format!("{sz} baris"));
+                                ui.selectable_value(&mut next_sz, sz, i18n::rows_count(sz));
                             }
                         });
                     if next_sz != app.page_size {
@@ -575,18 +613,21 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         parts.push(format!("{} insert", active_inserts.len()));
                     }
                     if !active_deletes.is_empty() {
-                        parts.push(format!("{} hapus", active_deletes.len()));
+                        parts.push(i18n::deletes_count(active_deletes.len()));
                     }
                     ui.label(
-                        RichText::new(format!("{total_pending} perubahan ({})", parts.join(" · ")))
-                            .font(font_sans_semibold(12.5))
-                            .color(Color32::from_rgb(0x11, 0x11, 0x11)),
+                        RichText::new(i18n::pending_changes_summary(
+                            total_pending,
+                            &parts.join(" · "),
+                        ))
+                        .font(font_sans_semibold(12.5))
+                        .color(Color32::from_rgb(0x11, 0x11, 0x11)),
                     );
                     ui.add_space(12.0);
                     let preview = if let Some(e) = active_edits.first() {
                         format!("{}  ({} → {})", e.column, e.old_value, e.new_value)
                     } else if let Some(ins) = active_inserts.first() {
-                        format!("+ INSERT ({} kolom)", ins.len())
+                        i18n::insert_cols_preview(ins.len())
                     } else if let Some((pk_col, pk_val)) = active_deletes.first() {
                         format!("- DELETE WHERE {pk_col} = {pk_val}")
                     } else {
@@ -607,13 +648,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 app.commit_pending_edits(&ctx);
                             }
                         });
-                        if secondary_button(ui, "Batalkan").clicked() {
+                        if secondary_button(ui, t.discard).clicked() {
                             app.discard_pending_edits();
                         }
                         let diff_lbl = if app.show_diff_drawer {
-                            "Tutup Diff"
+                            t.close_diff
                         } else {
-                            "Diff"
+                            t.diff
                         };
                         if secondary_button(ui, diff_lbl).clicked() {
                             app.show_diff_drawer = !app.show_diff_drawer;
@@ -633,7 +674,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 )
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new("Preview Diff Perubahan (1 Transaksi)")
+                        RichText::new(t.diff_preview_title)
                             .font(font_sans_semibold(12.0))
                             .color(p.text),
                     );
@@ -696,7 +737,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Cell Inspector")
+                        RichText::new(t.cell_inspector)
                             .font(font_sans_semibold(13.0))
                             .color(p.text),
                     );
@@ -736,7 +777,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             || draft.trim_start().starts_with('['))
                     {
                         ui.label(
-                            RichText::new("JSON terdeteksi (pretty-printed)")
+                            RichText::new(t.json_pretty_detected)
                                 .font(font_sans_medium(10.5))
                                 .color(p.badge_local_fg),
                         );
@@ -759,13 +800,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if secondary_button(ui, "Salin").clicked() {
+                        if secondary_button(ui, t.copy).clicked() {
                             ctx.copy_text(draft.clone());
-                            app.show_toast("Nilai disalin ke clipboard", false);
+                            app.show_toast(t.value_copied_toast, false);
                         }
-                        if can_edit && primary_button(ui, "Terapkan").clicked() {
+                        if can_edit && primary_button(ui, t.apply).clicked() {
                             app.stage_edit(&pk, &col, &draft);
-                            app.show_toast(format!("Perubahan '{col}' masuk staging"), false);
+                            app.show_toast(i18n::staged_column_toast(&col), false);
                         }
                     });
                     ui.add_space(8.0);
@@ -783,7 +824,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 app.active_table
                             );
                             ctx.copy_text(sql);
-                            app.show_toast("UPDATE SQL disalin", false);
+                            app.show_toast(t.update_sql_copied, false);
                         }
                         if link_button(ui, "DELETE SQL").clicked() {
                             let pk_col = app
@@ -797,12 +838,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 app.active_table
                             );
                             ctx.copy_text(sql);
-                            app.show_toast("DELETE SQL disalin", false);
+                            app.show_toast(t.delete_sql_copied, false);
                         }
                     });
                 } else {
                     ui.label(
-                        RichText::new("Klik sel di tabel untuk melihat atau mengedit detailnya di sini.")
+                        RichText::new(t.inspector_empty)
                             .font(font_sans_medium(12.0))
                             .color(p.muted),
                     );
@@ -941,14 +982,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         ));
                                     }
                                     resp.context_menu(|ui| {
-                                        if ui.button("Close Tab").clicked() {
+                                        if ui.button(t.close_tab).clicked() {
                                             app.close_table_tab(&tab);
                                             ui.close();
                                         }
                                         if ui
                                             .add_enabled(
                                                 total_tabs > 1,
-                                                egui::Button::new("Close Others"),
+                                                egui::Button::new(t.close_others),
                                             )
                                             .clicked()
                                         {
@@ -958,7 +999,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         if ui
                                             .add_enabled(
                                                 tab_idx + 1 < total_tabs,
-                                                egui::Button::new("Close to the Right"),
+                                                egui::Button::new(t.close_to_right),
                                             )
                                             .clicked()
                                         {
@@ -968,7 +1009,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         if ui
                                             .add_enabled(
                                                 tab_idx > 0,
-                                                egui::Button::new("Close to the Left"),
+                                                egui::Button::new(t.close_to_left),
                                             )
                                             .clicked()
                                         {
@@ -976,13 +1017,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                             ui.close();
                                         }
                                         ui.separator();
-                                        if ui.button("Close All Tabs").clicked() {
+                                        if ui.button(t.close_all_tabs).clicked() {
                                             app.close_all_table_tabs();
                                             ui.close();
                                         }
-                                        if ui.button("Copy Table Name").clicked() {
+                                        if ui.button(t.copy_table_name).clicked() {
                                             ctx.copy_text(tab.clone());
-                                            app.show_toast(format!("Disalin: {tab}"), false);
+                                            app.show_toast(i18n::copied_value_toast(&tab), false);
                                             ui.close();
                                         }
                                     });
@@ -1061,12 +1102,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                             });
                                         let edit_resp = ui.add(
                                             TextEdit::singleline(&mut app.new_filter_val)
-                                                .hint_text("nilai...")
+                                                .hint_text(t.filter_value_hint)
                                                 .desired_width(96.0),
                                         );
                                         let enter = edit_resp.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if (ui.small_button("Apply").clicked() || enter)
+                                        if (ui.small_button(t.apply).clicked() || enter)
                                             && !app.new_filter_val.trim().is_empty()
                                         {
                                             let next_id = app.next_filter_id;
@@ -1088,7 +1129,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 });
                         } else if app.is_live_connection && !active_cols.is_empty() {
                             let filter_btn = egui::Button::new(
-                                RichText::new("+ Filter")
+                                RichText::new(t.add_filter)
                                     .font(font_sans_medium(font::BODY))
                                     .color(p.text),
                             )
@@ -1165,42 +1206,42 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 ui.spacing_mut().item_spacing.x = 6.0;
 
                                 if secondary_button_sized(ui, "↻", control_h(), control_h())
-                                    .on_hover_text("Refresh tabel (Cmd+R)")
+                                    .on_hover_text(t.refresh_table_hover)
                                     .clicked()
                                 {
                                     app.pending_page_reload = true;
                                     app.show_toast(
-                                        format!("Merefresh '{}'...", app.active_table),
+                                        i18n::refreshing_table_toast(&app.active_table),
                                         false,
                                     );
                                 }
 
                                 let insp_lbl = if app.show_inspector {
-                                    "● Inspector"
+                                    t.inspector_active
                                 } else {
-                                    "Inspector"
+                                    t.inspector
                                 };
                                 if secondary_button(ui, insp_lbl)
-                                    .on_hover_text("Tampilkan/sembunyikan detail sel")
+                                    .on_hover_text(t.inspector_hover)
                                     .clicked()
                                 {
                                     app.show_inspector = !app.show_inspector;
                                 }
 
                                 let col_lbl = if app.show_col_picker {
-                                    "● Kolom"
+                                    t.columns_active
                                 } else {
-                                    "Kolom"
+                                    t.columns
                                 };
                                 if secondary_button(ui, col_lbl)
-                                    .on_hover_text("Pilih kolom yang ditampilkan")
+                                    .on_hover_text(t.columns_hover)
                                     .clicked()
                                 {
                                     app.show_col_picker = !app.show_col_picker;
                                 }
 
-                                let export_resp = secondary_button(ui, "Export   ")
-                                    .on_hover_text("Salin hasil ke CSV, JSON, atau SQL INSERT");
+                                let export_resp = secondary_button(ui, t.export)
+                                    .on_hover_text(t.export_hover);
                                 draw_chevron_down(
                                     ui.painter(),
                                     egui::pos2(
@@ -1212,30 +1253,41 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 egui::Popup::menu(&export_resp).show(|ui| {
                                     let raw_rows: Vec<Vec<String>> =
                                         visible_rows.iter().map(|(_, r)| r.clone()).collect();
-                                    if ui.button("Copy CSV").clicked() {
+                                    if ui.button(t.copy_csv).clicked() {
                                         ctx.copy_text(fx::format_csv(&active_cols, &raw_rows));
                                         app.show_toast(
-                                            format!("{} baris disalin sebagai CSV", raw_rows.len()),
+                                            i18n::copied_csv_toast(raw_rows.len()),
                                             false,
                                         );
                                         ui.close();
                                     }
-                                    if ui.button("Copy JSON").clicked() {
+                                    if ui.button(t.copy_json).clicked() {
                                         ctx.copy_text(fx::format_json(&active_cols, &raw_rows));
                                         app.show_toast(
-                                            format!("{} baris disalin sebagai JSON", raw_rows.len()),
+                                            i18n::copied_json_toast(raw_rows.len()),
                                             false,
                                         );
                                         ui.close();
                                     }
-                                    if ui.button("Copy SQL INSERT").clicked() {
+                                    if ui.button(t.copy_sql_insert).clicked() {
                                         ctx.copy_text(fx::format_sql_inserts(
                                             &app.active_table,
                                             &active_cols,
                                             &raw_rows,
                                         ));
                                         app.show_toast(
-                                            format!("{} INSERT SQL disalin", raw_rows.len()),
+                                            i18n::copied_sql_toast(raw_rows.len()),
+                                            false,
+                                        );
+                                        ui.close();
+                                    }
+                                    if ui.button("Copy Markdown").clicked() {
+                                        ctx.copy_text(fx::format_markdown(
+                                            &active_cols,
+                                            &raw_rows,
+                                        ));
+                                        app.show_toast(
+                                            format!("Copied {} rows as Markdown", raw_rows.len()),
                                             false,
                                         );
                                         ui.close();
@@ -1246,18 +1298,18 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 if let Some(sel_pk) = app.selected_row_pk.clone() {
                                     if app.can_edit_active_table() {
                                         let del_lbl = if app.is_row_deleted(&sel_pk) {
-                                            "Batal Hapus"
+                                            t.undo_delete
                                         } else {
-                                            "Hapus"
+                                            t.delete
                                         };
                                         if secondary_button(ui, del_lbl).clicked() {
                                             app.toggle_delete_row(&sel_pk);
                                         }
-                                        if secondary_button(ui, "Duplikat").clicked() {
+                                        if secondary_button(ui, t.duplicate).clicked() {
                                             app.start_duplicate_row(&sel_pk);
                                         }
                                     }
-                                    if secondary_button(ui, "Salin").clicked()
+                                    if secondary_button(ui, t.copy).clicked()
                                         && let Some((_, row_vals)) =
                                             visible_rows.iter().find(|(pk, _)| pk == &sel_pk)
                                     {
@@ -1265,13 +1317,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                             &active_cols,
                                             std::slice::from_ref(row_vals),
                                         ));
-                                        app.show_toast("1 baris disalin sebagai JSON", false);
+                                        app.show_toast(t.copied_one_row_json, false);
                                     }
                                 }
 
                                 ui.add(
                                     TextEdit::singleline(&mut app.row_search)
-                                        .hint_text("Cari di halaman...")
+                                        .hint_text(t.search_page_hint)
                                         .font(font_mono(font::SMALL))
                                         .desired_width(142.0)
                                         .min_size(Vec2::new(142.0, control_h()))
@@ -1294,7 +1346,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
                             ui.label(
-                                RichText::new("Kolom:")
+                                RichText::new(t.columns_label)
                                     .font(font_sans_semibold(11.5))
                                     .color(p.text),
                             );
@@ -1309,7 +1361,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 }
                             }
                             if !app.hidden_columns.is_empty()
-                                && link_button(ui, "Tampilkan semua").clicked()
+                                && link_button(ui, t.show_all).clicked()
                             {
                                 app.hidden_columns.clear();
                             }
@@ -1326,15 +1378,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Tambah Baris Baru (staging)")
+                                RichText::new(t.add_row_staging_title)
                                     .font(font_sans_semibold(12.5))
                                     .color(p.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if primary_button(ui, "Masukkan Staging").clicked() {
+                                if primary_button(ui, t.add_to_staging).clicked() {
                                     app.stage_insert_row();
                                 }
-                                if secondary_button(ui, "Batal").clicked() {
+                                if secondary_button(ui, t.cancel).clicked() {
                                     app.adding_row = false;
                                 }
                             });
@@ -1380,15 +1432,15 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     ui.add_space(96.0);
                     fx::animated_empty_hero(
                         ui,
-                        "Belum terhubung ke database",
-                        "Pilih koneksi tersimpan atau buat koneksi PostgreSQL / MySQL baru.",
+                        t.not_connected_title,
+                        t.not_connected_subtitle,
                         "DB",
                     );
                     ui.add_space(18.0);
                     ui.horizontal(|ui| {
                         let pad = (ui.available_width() - 280.0).max(0.0) * 0.5;
                         ui.add_space(pad);
-                        if primary_button(ui, "Hubungkan database").clicked() {
+                        if primary_button(ui, t.connect_database).clicked() {
                             app.set_screen(Screen::Connections);
                         }
                         if secondary_button(ui, &format!("Command  {}", shortcut_label("K"))).clicked() {
@@ -1427,24 +1479,23 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!(
-                                    "Struktur Tabel: {}.{} ({} kolom)",
-                                    app.active_schema,
-                                    app.active_table,
-                                    cols.len()
+                                RichText::new(i18n::structure_title(
+                                    &app.active_schema,
+                                    &app.active_table,
+                                    cols.len(),
                                 ))
                                 .font(font_sans_semibold(13.5))
                                 .color(p.text),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if secondary_button(ui, "Salin CREATE DDL").clicked() {
+                                if secondary_button(ui, t.copy_create_ddl).clicked() {
                                     let ddl = fx::generate_create_table_ddl(
                                         &app.active_schema,
                                         &app.active_table,
                                         cols,
                                     );
                                     ctx.copy_text(ddl);
-                                    app.show_toast("CREATE TABLE DDL disalin", false);
+                                    app.show_toast(t.create_ddl_copied, false);
                                 }
                             });
                         });
@@ -1458,7 +1509,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             .column(Column::initial(90.0).at_least(70.0))
                             .column(Column::remainder().at_least(90.0))
                             .header(row_h(), |mut header| {
-                                for label in ["#", "Kolom", "Tipe Data", "Key", "Numerik"] {
+                                for label in [
+                                    "#",
+                                    t.col_column,
+                                    t.col_data_type,
+                                    t.col_key,
+                                    t.col_numeric,
+                                ] {
                                     header.col(|ui| {
                                         let r = ui.max_rect();
                                         ui.painter().rect_filled(r, CornerRadius::ZERO, p.panel);
@@ -1537,13 +1594,16 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     ui.add_space(96.0);
                     fx::animated_empty_hero(
                         ui,
-                        "Tidak ada tabel terbuka",
-                        "Pilih tabel dari sidebar kiri atau buka SQL Editor untuk menjalankan query.",
+                        t.no_open_table_title,
+                        t.no_open_table_subtitle,
                         "TBL",
                     );
                     ui.add_space(18.0);
-                    if secondary_button(ui, &format!("Buka SQL editor  {}", shortcut_label("E")))
-                        .clicked()
+                    if secondary_button(
+                        ui,
+                        &format!("{}  {}", t.sql_editor, shortcut_label("E")),
+                    )
+                    .clicked()
                     {
                         app.set_screen(Screen::SqlEditor);
                     }
@@ -1811,7 +1871,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                 } else {
                                                     val.to_string()
                                                 };
-                                                copied_toast = Some(format!("Disalin: {preview}"));
+                                                copied_toast = Some(i18n::copied_value_toast(&preview));
                                             }
                                             if resp.double_clicked()
                                                 && can_edit

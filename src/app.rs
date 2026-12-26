@@ -11,6 +11,7 @@ use crate::driver::{
     RowChange, SortDirection, TableFilter, TableInfo, TablePageRequest,
 };
 use crate::error::AppError;
+use crate::i18n;
 use crate::keychain;
 use crate::mock::{FilterChip, FilterOp, PendingEdit, QueryHistoryItem};
 use crate::mysql::MysqlDriver;
@@ -188,7 +189,7 @@ impl ConnectionForm {
             .port
             .trim()
             .parse::<u16>()
-            .map_err(|_| AppError::Validation("Port harus berupa angka 1–65535".into()))?;
+            .map_err(|_| AppError::Validation(i18n::tr().err_port_invalid.into()))?;
         let name = if self.name.trim().is_empty() {
             self.database.trim().to_string()
         } else {
@@ -197,7 +198,7 @@ impl ConnectionForm {
         let config = ConnectionConfig {
             id,
             name: if name.is_empty() {
-                "koneksi_baru".into()
+                i18n::tr().new_conn_default_name.into()
             } else {
                 name
             },
@@ -216,6 +217,7 @@ impl ConnectionForm {
 #[derive(Clone, Debug)]
 pub enum PendingConnAction {
     Disconnect,
+    DisconnectOne(String),
     ConnectSaved(ConnectionConfig),
 }
 
@@ -225,6 +227,25 @@ pub struct ConnectionSession {
     pub active_sql_tab_id: u64,
     pub next_sql_tab_id: u64,
     pub filters_by_table: HashMap<String, Vec<FilterChip>>,
+    pub tables: Vec<TableInfo>,
+    pub open_tabs: Vec<String>,
+    pub active_schema: String,
+    pub active_table: String,
+    pub live_columns: Vec<ColumnInfo>,
+    pub live_rows: Vec<Vec<String>>,
+    pub table_columns_cache: HashMap<String, Vec<ColumnInfo>>,
+    pub page: usize,
+    pub page_size: usize,
+    pub page_has_more: bool,
+    pub page_exec_ms: u64,
+    pub page_payload_bytes: usize,
+    pub sort_column: Option<String>,
+    pub sort_desc: bool,
+    pub hidden_columns: HashSet<String>,
+    pub pending_edits: Vec<PendingEdit>,
+    pub pending_deletes: Vec<(String, String, String)>,
+    pub pending_inserts: Vec<(String, Vec<(String, String)>)>,
+    pub prod_write_unlocked: bool,
 }
 
 impl Default for ConnectionSession {
@@ -245,7 +266,32 @@ impl Default for ConnectionSession {
             active_sql_tab_id: 1,
             next_sql_tab_id: 2,
             filters_by_table: HashMap::new(),
+            tables: Vec::new(),
+            open_tabs: Vec::new(),
+            active_schema: String::new(),
+            active_table: String::new(),
+            live_columns: Vec::new(),
+            live_rows: Vec::new(),
+            table_columns_cache: HashMap::new(),
+            page: 1,
+            page_size: 50,
+            page_has_more: false,
+            page_exec_ms: 0,
+            page_payload_bytes: 0,
+            sort_column: None,
+            sort_desc: false,
+            hidden_columns: HashSet::new(),
+            pending_edits: Vec::new(),
+            pending_deletes: Vec::new(),
+            pending_inserts: Vec::new(),
+            prod_write_unlocked: false,
         }
+    }
+}
+
+impl ConnectionSession {
+    pub fn total_pending(&self) -> usize {
+        self.pending_edits.len() + self.pending_deletes.len() + self.pending_inserts.len()
     }
 }
 
@@ -257,6 +303,8 @@ pub struct DbClientApp {
     pub connections: Vec<ConnectionConfig>,
     pub active_connection_id: String,
     pub active_driver: Option<ActiveDriver>,
+    pub live_drivers: HashMap<String, ActiveDriver>,
+    pub open_connections: Vec<String>,
     pub is_live_connection: bool,
 
     pub tables: Vec<TableInfo>,
@@ -327,6 +375,7 @@ pub struct DbClientApp {
     pub sql_history_search: String,
     pub saved_queries: Vec<(String, String)>, // (name, sql)
     pub save_query_name: String,
+    pub pinned_tables_by_conn: HashMap<String, HashSet<String>>,
     pub pending_dangerous_sql: Option<(String, String)>, // (sql, reason)
     pub pending_delete_conn: Option<(String, String)>,   // (id, name)
     pub pending_conn_action: Option<PendingConnAction>,
@@ -343,11 +392,19 @@ pub struct DbClientApp {
     runtime: Runtime,
     event_tx: Sender<AsyncEvent>,
     event_rx: Receiver<AsyncEvent>,
+
+    // Native macOS vibrancy backing (no-op on other platforms)
+    vibrancy: crate::macos_vibrancy::VibrancyState,
 }
 
 impl DbClientApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let settings = store::load_settings();
+        i18n::set_lang(settings.language);
+        crate::theme::set_theme_mode_quiet(settings.theme);
+        crate::theme::set_density_mode_quiet(settings.density);
         install_theme(&cc.egui_ctx);
+        let vibrancy = crate::macos_vibrancy::attach(cc);
 
         let runtime = Runtime::new().expect("failed to initialize tokio runtime");
         let (event_tx, event_rx) = mpsc::channel();
@@ -365,6 +422,8 @@ impl DbClientApp {
             connections: saved,
             active_connection_id,
             active_driver: None,
+            live_drivers: HashMap::new(),
+            open_connections: Vec::new(),
             is_live_connection: false,
             tables: Vec::new(),
             tables_loading: false,
@@ -445,6 +504,7 @@ impl DbClientApp {
             sql_history_search: String::new(),
             saved_queries: store::load_saved_queries().unwrap_or_default(),
             save_query_name: String::new(),
+            pinned_tables_by_conn: store::load_pinned_tables(),
             pending_dangerous_sql: None,
             pending_delete_conn: None,
             pending_conn_action: None,
@@ -457,6 +517,7 @@ impl DbClientApp {
             runtime,
             event_tx,
             event_rx,
+            vibrancy,
         }
     }
 
@@ -473,7 +534,7 @@ impl DbClientApp {
         if !self.is_live_connection && matches!(next, Screen::SqlEditor | Screen::DataGrid) {
             self.screen = Screen::Connections;
             self.screen_changed_at = Instant::now();
-            self.show_toast("Hubungkan ke database terlebih dahulu", true);
+            self.show_toast(i18n::tr().toast_connect_first, true);
             return;
         }
         if self.screen != next {
@@ -497,6 +558,25 @@ impl DbClientApp {
                 active_sql_tab_id: self.active_sql_tab_id,
                 next_sql_tab_id: self.next_sql_tab_id,
                 filters_by_table: self.filters_by_table.clone(),
+                tables: self.tables.clone(),
+                open_tabs: self.open_tabs.clone(),
+                active_schema: self.active_schema.clone(),
+                active_table: self.active_table.clone(),
+                live_columns: self.live_columns.clone(),
+                live_rows: self.live_rows.clone(),
+                table_columns_cache: self.table_columns_cache.clone(),
+                page: self.page,
+                page_size: self.page_size,
+                page_has_more: self.page_has_more,
+                page_exec_ms: self.page_exec_ms,
+                page_payload_bytes: self.page_payload_bytes,
+                sort_column: self.sort_column.clone(),
+                sort_desc: self.sort_desc,
+                hidden_columns: self.hidden_columns.clone(),
+                pending_edits: self.pending_edits.clone(),
+                pending_deletes: self.pending_deletes.clone(),
+                pending_inserts: self.pending_inserts.clone(),
+                prod_write_unlocked: self.prod_write_unlocked,
             },
         );
     }
@@ -511,66 +591,160 @@ impl DbClientApp {
         self.active_sql_tab_id = session.active_sql_tab_id;
         self.next_sql_tab_id = session.next_sql_tab_id;
         self.filters_by_table = session.filters_by_table;
+        self.tables = session.tables;
+        self.open_tabs = session.open_tabs;
+        self.active_schema = session.active_schema;
+        self.active_table = session.active_table;
+        self.live_columns = session.live_columns;
+        self.live_rows = session.live_rows;
+        self.table_columns_cache = session.table_columns_cache;
+        self.page = session.page;
+        self.page_size = session.page_size;
+        self.page_has_more = session.page_has_more;
+        self.page_exec_ms = session.page_exec_ms;
+        self.page_payload_bytes = session.page_payload_bytes;
+        self.sort_column = session.sort_column;
+        self.sort_desc = session.sort_desc;
+        self.hidden_columns = session.hidden_columns;
+        self.pending_edits = session.pending_edits;
+        self.pending_deletes = session.pending_deletes;
+        self.pending_inserts = session.pending_inserts;
+        self.prod_write_unlocked = session.prod_write_unlocked;
+    }
+
+    pub fn is_connection_open(&self, id: &str) -> bool {
+        self.live_drivers.contains_key(id)
+    }
+
+    pub fn pending_count_for_conn(&self, id: &str) -> usize {
+        if self.is_live_connection && self.active_connection_id == id {
+            self.total_pending_all()
+        } else {
+            self.sessions_by_conn
+                .get(id)
+                .map_or(0, ConnectionSession::total_pending)
+        }
+    }
+
+    pub fn switch_to_connection(&mut self, id: &str) {
+        let Some(driver) = self.live_drivers.get(id).cloned() else {
+            return;
+        };
+        if self.is_live_connection && self.active_connection_id == id {
+            if self.screen == Screen::Connections {
+                self.set_screen(Screen::DataGrid);
+            }
+            return;
+        }
+        if self.is_live_connection && !self.active_connection_id.is_empty() {
+            self.save_current_session();
+        }
+        self.active_connection_id = id.to_string();
+        self.active_driver = Some(driver);
+        self.is_live_connection = true;
+        self.load_session_for(id);
+        self.tables_loading = false;
+        self.tables_error = None;
+        self.page_loading = false;
+        self.page_error = None;
+        self.columns_loading.clear();
+        self.columns_failed.clear();
+        self.adding_row = false;
+        self.show_diff_drawer = false;
+        self.editing_cell = None;
+        self.selected_row_pk = None;
+        self.inspected_cell = None;
+        if self.screen == Screen::Connections {
+            self.set_screen(Screen::DataGrid);
+        }
+    }
+
+    pub fn request_close_connection(&mut self, id: &str) {
+        if !self.is_connection_open(id) {
+            return;
+        }
+        if self.pending_count_for_conn(id) > 0 {
+            self.pending_conn_action = Some(PendingConnAction::DisconnectOne(id.to_string()));
+        } else {
+            self.close_connection(id);
+        }
+    }
+
+    pub fn close_connection(&mut self, id: &str) {
+        let was_active = self.active_connection_id == id;
+        self.live_drivers.remove(id);
+        self.open_connections.retain(|cid| cid != id);
+        self.sessions_by_conn.remove(id);
+        self.pending_conn_action = None;
+
+        if was_active {
+            if let Some(next_id) = self.open_connections.last().cloned() {
+                // Clear active_connection_id so switch_to_connection does not re-save the closed session.
+                self.active_connection_id.clear();
+                self.active_driver = None;
+                self.is_live_connection = false;
+                self.switch_to_connection(&next_id);
+                self.show_toast(i18n::tr().toast_disconnected, false);
+                return;
+            }
+            self.active_driver = None;
+            self.is_live_connection = false;
+            self.active_connection_id.clear();
+            self.tables.clear();
+            self.tables_loading = false;
+            self.tables_error = None;
+            self.open_tabs.clear();
+            self.active_schema.clear();
+            self.active_table.clear();
+            self.live_columns.clear();
+            self.live_rows.clear();
+            self.page = 1;
+            self.page_has_more = false;
+            self.page_loading = false;
+            self.page_error = None;
+            self.page_payload_bytes = 0;
+            self.table_columns_cache.clear();
+            self.columns_loading.clear();
+            self.columns_failed.clear();
+            self.prod_write_unlocked = false;
+            self.show_unlock_modal = false;
+            self.unlock_password_input.clear();
+            self.unlock_error = None;
+            self.pending_edits.clear();
+            self.pending_deletes.clear();
+            self.pending_inserts.clear();
+            self.adding_row = false;
+            self.show_diff_drawer = false;
+            self.editing_cell = None;
+            self.selected_row_pk = None;
+            self.inspected_cell = None;
+            self.show_inspector = false;
+            self.status_message = None;
+            self.screen = Screen::Connections;
+            self.screen_changed_at = Instant::now();
+        }
+        self.show_toast(i18n::tr().toast_disconnected, false);
     }
 
     pub fn request_disconnect(&mut self) {
         if !self.is_live_connection {
             return;
         }
-        if self.total_pending_all() > 0 {
-            self.pending_conn_action = Some(PendingConnAction::Disconnect);
-        } else {
-            self.disconnect();
-        }
+        let id = self.active_connection_id.clone();
+        self.request_close_connection(&id);
     }
 
     pub fn disconnect(&mut self) {
-        self.save_current_session();
-        self.active_driver = None;
-        self.is_live_connection = false;
-        self.active_connection_id.clear();
-        self.tables.clear();
-        self.tables_loading = false;
-        self.tables_error = None;
-        self.open_tabs.clear();
-        self.active_schema.clear();
-        self.active_table.clear();
-        self.live_columns.clear();
-        self.live_rows.clear();
-        self.page = 1;
-        self.page_has_more = false;
-        self.page_loading = false;
-        self.page_error = None;
-        self.page_payload_bytes = 0;
-        self.table_columns_cache.clear();
-        self.columns_loading.clear();
-        self.columns_failed.clear();
-        self.prod_write_unlocked = false;
-        self.show_unlock_modal = false;
-        self.unlock_password_input.clear();
-        self.unlock_error = None;
-        self.pending_edits.clear();
-        self.pending_deletes.clear();
-        self.pending_inserts.clear();
-        self.adding_row = false;
-        self.show_diff_drawer = false;
-        self.editing_cell = None;
-        self.selected_row_pk = None;
-        self.inspected_cell = None;
-        self.show_inspector = false;
-        self.status_message = None;
-        self.pending_conn_action = None;
-        self.screen = Screen::Connections;
-        self.screen_changed_at = Instant::now();
-        self.show_toast("Koneksi diputus", false);
+        let id = self.active_connection_id.clone();
+        if !id.is_empty() {
+            self.close_connection(&id);
+        }
     }
 
     pub fn request_connect_saved(&mut self, config: ConnectionConfig, ctx: Context) {
-        if self.is_live_connection
-            && self.active_connection_id != config.id
-            && self.total_pending_all() > 0
-        {
-            self.pending_conn_action = Some(PendingConnAction::ConnectSaved(config));
+        // TablePlus-style: clicking an already-open connection switches tabs instantaneously.
+        if self.is_connection_open(&config.id) {
+            self.switch_to_connection(&config.id);
             return;
         }
         self.start_connect_saved(config, ctx);
@@ -614,9 +788,8 @@ impl DbClientApp {
         };
         let password = self.conn_form.password.clone();
         self.conn_busy = true;
-        self.conn_feedback = Some(ConnFeedback::Info(format!(
-            "Menguji koneksi {}...",
-            config.kind.label()
+        self.conn_feedback = Some(ConnFeedback::Info(i18n::testing_connection(
+            config.kind.label(),
         )));
 
         let tx = self.event_tx.clone();
@@ -678,10 +851,7 @@ impl DbClientApp {
             password: String::new(),
             environment: conn.environment,
         };
-        self.conn_feedback = Some(ConnFeedback::Info(format!(
-            "Mengedit '{}' (kosongkan password jika tidak diubah)",
-            conn.name
-        )));
+        self.conn_feedback = Some(ConnFeedback::Info(i18n::editing_conn_feedback(&conn.name)));
     }
 
     pub fn delete_saved_connection(&mut self, id: &str) {
@@ -699,7 +869,7 @@ impl DbClientApp {
         } else if self.active_connection_id == id {
             self.active_connection_id.clear();
         }
-        self.show_toast("Koneksi tersimpan dihapus", false);
+        self.show_toast(i18n::tr().toast_conn_deleted, false);
     }
 
     pub fn start_connect_saved(&mut self, config: ConnectionConfig, ctx: Context) {
@@ -716,12 +886,11 @@ impl DbClientApp {
 
     fn start_connect_with_password(&mut self, config: ConnectionConfig, password: String, ctx: Context) {
         self.conn_busy = true;
-        self.conn_feedback = Some(ConnFeedback::Info(format!(
-            "Menghubungkan ke {} ({} · {}:{})...",
-            config.name,
+        self.conn_feedback = Some(ConnFeedback::Info(i18n::connecting_to(
+            &config.name,
             config.kind.label(),
-            config.host,
-            config.port
+            &config.host,
+            config.port,
         )));
 
         let tx = self.event_tx.clone();
@@ -852,9 +1021,9 @@ impl DbClientApp {
             match event {
                 AsyncEvent::TestFinished(Ok(info)) => {
                     self.conn_busy = false;
-                    self.conn_feedback = Some(ConnFeedback::Success(format!(
-                        "Terhubung ke {} ({} ms)",
-                        info.server_version, info.latency_ms
+                    self.conn_feedback = Some(ConnFeedback::Success(i18n::connected_version(
+                        &info.server_version,
+                        info.latency_ms,
                     )));
                     self.trigger_sparkle();
                 }
@@ -870,22 +1039,24 @@ impl DbClientApp {
                     if self.is_live_connection && !self.active_connection_id.is_empty() {
                         self.save_current_session();
                     }
+                    let driver_clone = driver.clone();
+                    self.live_drivers.insert(config.id.clone(), driver);
+                    if !self.open_connections.iter().any(|id| id == &config.id) {
+                        self.open_connections.push(config.id.clone());
+                    }
                     self.active_connection_id = config.id.clone();
                     self.load_session_for(&config.id);
-                    let driver_clone = driver.clone();
-                    self.active_driver = Some(driver);
+                    self.active_driver = Some(driver_clone.clone());
                     self.is_live_connection = true;
                     self.conn_feedback = None;
-                    let msg = format!(
-                        "Terhubung ke {} ({})",
-                        config.name,
-                        config.environment.label()
-                    );
+                    let msg = i18n::connected_env(&config.name, config.environment.label());
                     self.status_message = Some(msg.clone());
                     self.show_toast(msg, false);
                     self.trigger_sparkle();
                     self.set_screen(Screen::DataGrid);
-                    self.start_load_tables(driver_clone, ctx.clone());
+                    if self.tables.is_empty() {
+                        self.start_load_tables(driver_clone, ctx.clone());
+                    }
                 }
                 AsyncEvent::ConnectFinished {
                     config: _,
@@ -994,7 +1165,7 @@ impl DbClientApp {
                     self.show_diff_drawer = false;
                     self.editing_cell = None;
                     self.page_error = None;
-                    let msg = format!("{} baris diperbarui dalam 1 transaksi", res.affected_rows);
+                    let msg = i18n::rows_updated_tx(res.affected_rows);
                     self.status_message = Some(msg.clone());
                     self.show_toast(msg, false);
                     self.trigger_sparkle();
@@ -1070,7 +1241,7 @@ impl DbClientApp {
             if let Some(driver) = &self.active_driver {
                 driver.set_write_unlocked(false);
             }
-            self.show_toast("Koneksi production dikunci kembali (read-only)", false);
+            self.show_toast(i18n::tr().toast_prod_locked, false);
         } else {
             self.show_unlock_modal = true;
             self.unlock_password_input.clear();
@@ -1080,7 +1251,7 @@ impl DbClientApp {
 
     pub fn submit_production_unlock(&mut self) {
         let Some(conn_id) = self.active_connection().map(|c| c.id.clone()) else {
-            self.unlock_error = Some("Tidak ada koneksi aktif.".into());
+            self.unlock_error = Some(i18n::tr().err_no_active_conn.into());
             return;
         };
         match keychain::get_password(&conn_id) {
@@ -1096,17 +1267,14 @@ impl DbClientApp {
                     self.show_unlock_modal = false;
                     self.unlock_password_input.clear();
                     self.unlock_error = None;
-                    self.show_toast(
-                        "Akses write production dibuka sementara untuk sesi ini",
-                        false,
-                    );
+                    self.show_toast(i18n::tr().toast_prod_unlocked, false);
                 }
                 Err(msg) => {
                     self.unlock_error = Some(msg.into());
                 }
             },
             Err(err) => {
-                self.unlock_error = Some(format!("Gagal membaca Keychain: {err}"));
+                self.unlock_error = Some(i18n::keychain_read_error(&err.to_string()));
             }
         }
     }
@@ -1191,7 +1359,7 @@ impl DbClientApp {
     pub fn save_current_query(&mut self) {
         let sql = self.active_sql_tab().sql.trim().to_string();
         if sql.is_empty() {
-            self.show_toast("Editor SQL masih kosong", true);
+            self.show_toast(i18n::tr().toast_sql_empty, true);
             return;
         }
         let name = if self.save_query_name.trim().is_empty() {
@@ -1203,7 +1371,7 @@ impl DbClientApp {
         self.saved_queries.insert(0, (name.clone(), sql));
         let _ = store::save_saved_queries(&self.saved_queries);
         self.save_query_name.clear();
-        self.show_toast(format!("Tersimpan: '{name}'"), false);
+        self.show_toast(i18n::saved_query_toast(&name), false);
     }
 
     pub fn remove_saved_query(&mut self, name: &str) {
@@ -1311,6 +1479,37 @@ impl DbClientApp {
             || self.pending_inserts.iter().any(|(t, _)| t == table)
     }
 
+    pub fn is_table_pinned(&self, schema: &str, table: &str) -> bool {
+        let key = format!("{schema}.{table}");
+        self.pinned_tables_by_conn
+            .get(&self.active_connection_id)
+            .is_some_and(|set| set.contains(&key))
+    }
+
+    pub fn toggle_pin_table(&mut self, schema: &str, table: &str) {
+        if self.active_connection_id.is_empty() {
+            return;
+        }
+        let key = format!("{schema}.{table}");
+        let set = self
+            .pinned_tables_by_conn
+            .entry(self.active_connection_id.clone())
+            .or_default();
+        let pinned = if set.remove(&key) {
+            false
+        } else {
+            set.insert(key);
+            true
+        };
+        let _ = store::save_pinned_tables(&self.pinned_tables_by_conn);
+        let msg = if pinned {
+            format!("Pinned '{table}'")
+        } else {
+            format!("Unpinned '{table}'")
+        };
+        self.show_toast(msg, false);
+    }
+
     pub fn is_row_deleted(&self, row_pk: &str) -> bool {
         self.pending_deletes
             .iter()
@@ -1392,14 +1591,14 @@ impl DbClientApp {
             .cloned()
             .collect();
         if non_empty.is_empty() {
-            self.show_toast("Isi minimal 1 kolom untuk menambah baris", true);
+            self.show_toast(i18n::tr().toast_need_one_col, true);
             return;
         }
         self.pending_inserts
             .push((self.active_table.clone(), non_empty));
         self.adding_row = false;
         self.new_row_draft.clear();
-        self.show_toast("Baris baru masuk ke staging", false);
+        self.show_toast(i18n::tr().toast_row_staged, false);
     }
 
     pub fn has_pending_edit(&self, row_pk: &str, col: &str) -> bool {
@@ -1514,7 +1713,7 @@ impl DbClientApp {
             return;
         }
 
-        self.show_toast("Hubungkan ke database terlebih dahulu", true);
+        self.show_toast(i18n::tr().toast_connect_first, true);
     }
 
     pub fn patched_live_rows(&self) -> Vec<(String, Vec<String>)> {
@@ -1590,13 +1789,13 @@ impl DbClientApp {
             is_live: src.is_live,
         });
         self.active_sql_tab_id = id;
-        self.show_toast("Tab SQL diduplikasi", false);
+        self.show_toast(i18n::tr().toast_tab_duplicated, false);
     }
 
     pub fn clear_sql_history(&mut self) {
         self.sql_history.clear();
         let _ = store::save_history(&[]);
-        self.show_toast("Riwayat query dibersihkan", false);
+        self.show_toast(i18n::tr().toast_history_cleared, false);
     }
 
     pub fn close_sql_tab(&mut self, id: u64) {
@@ -1686,7 +1885,7 @@ impl DbClientApp {
             return;
         }
 
-        self.show_toast("Hubungkan ke database terlebih dahulu untuk menjalankan SQL", true);
+        self.show_toast(i18n::tr().toast_connect_first_sql, true);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
@@ -1711,7 +1910,7 @@ impl DbClientApp {
         }) {
             if self.is_live_connection && !self.active_table.is_empty() {
                 self.pending_page_reload = true;
-                self.show_toast(format!("Merefresh '{}'...", self.active_table), false);
+                self.show_toast(i18n::refreshing_table_toast(&self.active_table), false);
             }
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
@@ -1850,7 +2049,22 @@ pub fn group_tables_by_schema(tables: &[TableInfo], query: &str) -> Vec<(String,
 }
 
 impl App for DbClientApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if crate::theme::is_glass() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            let bg = crate::theme::palette().bg;
+            [
+                bg.r() as f32 / 255.0,
+                bg.g() as f32 / 255.0,
+                bg.b() as f32 / 255.0,
+                1.0,
+            ]
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.vibrancy.sync(crate::theme::theme_mode());
         let ctx = ui.ctx().clone();
         self.poll_async_events(&ctx);
         if self.pending_page_reload && self.is_live_connection {
@@ -1901,15 +2115,13 @@ impl App for DbClientApp {
                         .show(ui, |ui| {
                             ui.set_width(380.0);
                             ui.label(
-                                egui::RichText::new("Unlock Write Production")
+                                egui::RichText::new(i18n::tr().unlock_title)
                                     .font(crate::theme::font_sans_semibold(14.5))
                                     .color(p.text),
                             );
                             ui.add_space(6.0);
                             ui.label(
-                                egui::RichText::new(
-                                    "Masukkan password koneksi yang tersimpan di Keychain untuk membuka akses write sementara pada sesi ini. Akan otomatis terkunci kembali saat disconnect.",
-                                )
+                                egui::RichText::new(i18n::tr().unlock_desc)
                                 .font(crate::theme::font_sans_medium(crate::theme::font::SMALL))
                                 .color(p.secondary),
                             );
@@ -1917,7 +2129,7 @@ impl App for DbClientApp {
                             let te = ui.add(
                                 egui::TextEdit::singleline(&mut self.unlock_password_input)
                                     .password(true)
-                                    .hint_text("Password koneksi (Keychain)")
+                                    .hint_text(i18n::tr().unlock_hint)
                                     .font(crate::theme::font_mono(crate::theme::font::MONO))
                                     .desired_width(f32::INFINITY)
                                     .min_size(egui::Vec2::new(0.0, crate::theme::control_h() + 4.0))
@@ -1938,10 +2150,14 @@ impl App for DbClientApp {
                             ui.add_space(14.0);
                             ui.horizontal(|ui| {
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if crate::theme::primary_button(ui, "Verifikasi & Buka").clicked() {
+                                    if crate::theme::primary_button(ui, i18n::tr().unlock_confirm)
+                                        .clicked()
+                                    {
                                         submit_unlock = true;
                                     }
-                                    if crate::theme::secondary_button(ui, "Batal").clicked() {
+                                    if crate::theme::secondary_button(ui, i18n::tr().cancel)
+                                        .clicked()
+                                    {
                                         close_modal = true;
                                     }
                                 });
@@ -1972,9 +2188,9 @@ impl App for DbClientApp {
             && let Some(confirmed) = ui::fx::show_confirm_modal(
                 &ctx,
                 "delete_conn_modal",
-                "Hapus Koneksi Tersimpan",
-                &format!("Yakin ingin menghapus koneksi '{conn_name}' beserta password di Keychain?"),
-                "Hapus",
+                i18n::tr().delete_conn_title,
+                &i18n::delete_conn_message(&conn_name),
+                i18n::tr().delete,
                 true,
             )
         {
@@ -1986,22 +2202,27 @@ impl App for DbClientApp {
 
         // Uncommitted staging changes confirmation modal before disconnect/switch
         if let Some(action) = self.pending_conn_action.clone() {
-            let count = self.total_pending_all();
+            let count = match &action {
+                PendingConnAction::DisconnectOne(id) => self.pending_count_for_conn(id),
+                _ => self.total_pending_all(),
+            };
             let title = match &action {
-                PendingConnAction::Disconnect => "Putus Koneksi?",
-                PendingConnAction::ConnectSaved(_) => "Pindah Koneksi?",
+                PendingConnAction::Disconnect | PendingConnAction::DisconnectOne(_) => {
+                    i18n::tr().pending_disconnect_title
+                }
+                PendingConnAction::ConnectSaved(_) => i18n::tr().pending_switch_title,
             };
             let confirm_lbl = match &action {
-                PendingConnAction::Disconnect => "Putus & Buang",
-                PendingConnAction::ConnectSaved(_) => "Pindah & Buang",
+                PendingConnAction::Disconnect | PendingConnAction::DisconnectOne(_) => {
+                    i18n::tr().pending_disconnect_btn
+                }
+                PendingConnAction::ConnectSaved(_) => i18n::tr().pending_switch_btn,
             };
             if let Some(confirmed) = ui::fx::show_confirm_modal(
                 &ctx,
                 "pending_changes_nav_modal",
                 title,
-                &format!(
-                    "Ada {count} perubahan staging yang belum di-commit. Jika dilanjutkan, perubahan tersebut akan dibuang."
-                ),
+                &i18n::pending_changes_nav_message(count),
                 confirm_lbl,
                 true,
             ) {
@@ -2009,6 +2230,7 @@ impl App for DbClientApp {
                 if confirmed {
                     match action {
                         PendingConnAction::Disconnect => self.disconnect(),
+                        PendingConnAction::DisconnectOne(id) => self.close_connection(&id),
                         PendingConnAction::ConnectSaved(cfg) => {
                             self.pending_edits.clear();
                             self.pending_deletes.clear();

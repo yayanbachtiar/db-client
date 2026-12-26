@@ -1,14 +1,16 @@
 //! Structured light palette, bundled fonts, and crisp widget styling inspired by ZapFast.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use egui::{
     Color32, Context, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Margin,
     Response, RichText, Stroke, TextStyle, Ui, Vec2, Visuals,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::driver::Environment;
+use crate::i18n;
 
 /// Shared layout sizing tokens so bars, controls, grid rows, and sidebar stay aligned.
 pub mod size {
@@ -83,10 +85,14 @@ pub fn truncate_text(
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
     Clean,
+    #[default]
     NeoBrutal,
+    GlassLight,
+    GlassDark,
 }
 
 impl ThemeMode {
@@ -94,20 +100,54 @@ impl ThemeMode {
         match self {
             Self::Clean => "Clean Light",
             Self::NeoBrutal => "Neo-Brutalism",
+            Self::GlassLight => "Glass Light",
+            Self::GlassDark => "Glass Dark",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Clean => "CLEAN",
+            Self::NeoBrutal => "BRUTAL!!",
+            Self::GlassLight => "GLASS",
+            Self::GlassDark => "GLASS DK",
         }
     }
 
     pub fn toggle(self) -> Self {
         match self {
             Self::Clean => Self::NeoBrutal,
-            Self::NeoBrutal => Self::Clean,
+            Self::NeoBrutal => Self::GlassLight,
+            Self::GlassLight => Self::GlassDark,
+            Self::GlassDark => Self::Clean,
+        }
+    }
+
+    fn to_code(self) -> u8 {
+        match self {
+            Self::Clean => 0,
+            Self::NeoBrutal => 1,
+            Self::GlassLight => 2,
+            Self::GlassDark => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Clean,
+            1 => Self::NeoBrutal,
+            2 => Self::GlassLight,
+            3 => Self::GlassDark,
+            _ => Self::NeoBrutal,
         }
     }
 }
 
 /// Density preset for table rows, bars, and controls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DensityMode {
+    #[default]
     Compact,
     Comfortable,
 }
@@ -128,11 +168,19 @@ impl DensityMode {
     }
 }
 
-static NEO_ACTIVE: AtomicBool = AtomicBool::new(true);
+static THEME_MODE_CODE: AtomicU8 = AtomicU8::new(1); // ThemeMode::NeoBrutal
 static COMPACT_ACTIVE: AtomicBool = AtomicBool::new(true);
 
 pub fn is_neo() -> bool {
-    NEO_ACTIVE.load(Ordering::Relaxed)
+    theme_mode() == ThemeMode::NeoBrutal
+}
+
+pub fn is_glass() -> bool {
+    matches!(theme_mode(), ThemeMode::GlassLight | ThemeMode::GlassDark)
+}
+
+pub fn is_dark() -> bool {
+    theme_mode() == ThemeMode::GlassDark
 }
 
 pub fn is_compact() -> bool {
@@ -147,10 +195,24 @@ pub fn density_mode() -> DensityMode {
     }
 }
 
+pub fn persist_settings() {
+    let settings = crate::store::AppSettings {
+        language: i18n::lang(),
+        theme: theme_mode(),
+        density: density_mode(),
+    };
+    let _ = crate::store::save_settings(&settings);
+}
+
 pub fn set_density_mode(ctx: &Context, mode: DensityMode) {
     COMPACT_ACTIVE.store(mode == DensityMode::Compact, Ordering::Relaxed);
     apply_visuals(ctx, theme_mode());
+    persist_settings();
     ctx.request_repaint();
+}
+
+pub fn set_density_mode_quiet(mode: DensityMode) {
+    COMPACT_ACTIVE.store(mode == DensityMode::Compact, Ordering::Relaxed);
 }
 
 pub fn control_h() -> f32 {
@@ -195,14 +257,26 @@ pub fn bar_h() -> f32 {
 
 pub fn density_toggle_button(ui: &mut Ui) -> Response {
     let mode = density_mode();
+    let t = i18n::tr();
     let resp = secondary_button_sized(ui, mode.label(), 44.0, control_h());
     if resp.clicked() {
         set_density_mode(ui.ctx(), mode.toggle());
     }
     resp.on_hover_text(match mode {
-        DensityMode::Compact => "Kerapatan: Compact (24px) — klik untuk Comfortable (28px)",
-        DensityMode::Comfortable => "Kerapatan: Comfortable (28px) — klik untuk Compact (24px)",
+        DensityMode::Compact => t.density_compact_hover,
+        DensityMode::Comfortable => t.density_comfortable_hover,
     })
+}
+
+pub fn lang_toggle_button(ui: &mut Ui) -> Response {
+    let current = i18n::lang();
+    let resp = secondary_button_sized(ui, current.label(), 36.0, control_h());
+    if resp.clicked() {
+        i18n::set_lang(current.toggle());
+        persist_settings();
+        ui.ctx().request_repaint();
+    }
+    resp.on_hover_text(i18n::tr().lang_toggle_hover)
 }
 
 /// Draws a crisp vector down-chevron inside a button rect (avoids missing-glyph tofu boxes).
@@ -216,21 +290,27 @@ pub fn draw_chevron_down(painter: &egui::Painter, center: egui::Pos2, color: Col
 }
 
 pub fn theme_mode() -> ThemeMode {
-    if is_neo() {
-        ThemeMode::NeoBrutal
-    } else {
-        ThemeMode::Clean
-    }
+    ThemeMode::from_code(THEME_MODE_CODE.load(Ordering::Relaxed))
 }
 
 pub fn palette() -> Palette {
-    if is_neo() { NEO_PALETTE } else { PALETTE }
+    match theme_mode() {
+        ThemeMode::Clean => PALETTE,
+        ThemeMode::NeoBrutal => NEO_PALETTE,
+        ThemeMode::GlassLight => GLASS_LIGHT_PALETTE,
+        ThemeMode::GlassDark => GLASS_DARK_PALETTE,
+    }
 }
 
 pub fn set_theme_mode(ctx: &Context, mode: ThemeMode) {
-    NEO_ACTIVE.store(mode == ThemeMode::NeoBrutal, Ordering::Relaxed);
+    THEME_MODE_CODE.store(mode.to_code(), Ordering::Relaxed);
     apply_visuals(ctx, mode);
+    persist_settings();
     ctx.request_repaint();
+}
+
+pub fn set_theme_mode_quiet(mode: ThemeMode) {
+    THEME_MODE_CODE.store(mode.to_code(), Ordering::Relaxed);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -319,6 +399,64 @@ pub const NEO_PALETTE: Palette = Palette {
     sql_comment: Color32::from_rgb(0x52, 0x52, 0x5b),
 };
 
+/// macOS-inspired Liquid Glass (Light): frosted cool surfaces, crisp white specular edges, vibrant blue accent.
+pub const GLASS_LIGHT_PALETTE: Palette = Palette {
+    bg: Color32::from_rgba_premultiplied(210, 214, 220, 222),
+    panel: Color32::from_rgba_premultiplied(196, 202, 212, 212),
+    sidebar: Color32::from_rgba_premultiplied(178, 186, 198, 198),
+    hover: Color32::from_rgba_premultiplied(198, 210, 228, 228),
+    border: Color32::from_rgb(0xc8, 0xd4, 0xe8),
+    border_subtle: Color32::from_rgb(0xdc, 0xe4, 0xf2),
+    text: Color32::from_rgb(0x0f, 0x17, 0x2a),
+    secondary: Color32::from_rgb(0x47, 0x55, 0x69),
+    muted: Color32::from_rgb(0x6e, 0x7e, 0x96),
+    accent: Color32::from_rgb(0x00, 0x7a, 0xff),
+    accent_hover: Color32::from_rgb(0x00, 0x62, 0xcc),
+    on_accent: Color32::WHITE,
+    badge_local_bg: Color32::from_rgba_premultiplied(180, 212, 194, 220),
+    badge_local_fg: Color32::from_rgb(0x0f, 0x6a, 0x38),
+    badge_staging_bg: Color32::from_rgba_premultiplied(188, 204, 225, 225),
+    badge_staging_fg: Color32::from_rgb(0x00, 0x56, 0xb8),
+    badge_prod_bg: Color32::from_rgba_premultiplied(230, 206, 190, 230),
+    badge_prod_fg: Color32::from_rgb(0x9a, 0x34, 0x12),
+    pending_cell: Color32::from_rgba_premultiplied(224, 212, 158, 225),
+    pending_bar: Color32::from_rgba_premultiplied(235, 228, 196, 235),
+    pending_border: Color32::from_rgb(0xe8, 0xcb, 0x74),
+    sql_keyword: Color32::from_rgb(0x6d, 0x28, 0xd9),
+    sql_string: Color32::from_rgb(0x0e, 0x74, 0x45),
+    sql_number: Color32::from_rgb(0x00, 0x66, 0xd6),
+    sql_comment: Color32::from_rgb(0x74, 0x84, 0x9c),
+};
+
+/// macOS-inspired Liquid Glass (Dark): obsidian translucent surfaces, luminous hairline borders, vibrant sapphire accent.
+pub const GLASS_DARK_PALETTE: Palette = Palette {
+    bg: Color32::from_rgba_premultiplied(16, 20, 28, 222),
+    panel: Color32::from_rgba_premultiplied(22, 27, 37, 212),
+    sidebar: Color32::from_rgba_premultiplied(14, 18, 27, 196),
+    hover: Color32::from_rgba_premultiplied(40, 50, 68, 230),
+    border: Color32::from_rgb(0x31, 0x3c, 0x52),
+    border_subtle: Color32::from_rgb(0x23, 0x2b, 0x3b),
+    text: Color32::from_rgb(0xec, 0xf1, 0xf8),
+    secondary: Color32::from_rgb(0xa3, 0xb1, 0xc6),
+    muted: Color32::from_rgb(0x6f, 0x7f, 0x96),
+    accent: Color32::from_rgb(0x0a, 0x84, 0xff),
+    accent_hover: Color32::from_rgb(0x3b, 0x9e, 0xff),
+    on_accent: Color32::WHITE,
+    badge_local_bg: Color32::from_rgba_premultiplied(22, 62, 42, 220),
+    badge_local_fg: Color32::from_rgb(0x6e, 0xe7, 0xa8),
+    badge_staging_bg: Color32::from_rgba_premultiplied(20, 52, 92, 225),
+    badge_staging_fg: Color32::from_rgb(0x7d, 0xc4, 0xff),
+    badge_prod_bg: Color32::from_rgba_premultiplied(84, 34, 24, 230),
+    badge_prod_fg: Color32::from_rgb(0xff, 0xa0, 0x7a),
+    pending_cell: Color32::from_rgba_premultiplied(92, 74, 22, 210),
+    pending_bar: Color32::from_rgba_premultiplied(64, 52, 18, 225),
+    pending_border: Color32::from_rgb(0x9a, 0x7b, 0x2c),
+    sql_keyword: Color32::from_rgb(0xc4, 0x90, 0xff),
+    sql_string: Color32::from_rgb(0x6e, 0xe7, 0xa8),
+    sql_number: Color32::from_rgb(0x79, 0xc0, 0xff),
+    sql_comment: Color32::from_rgb(0x6f, 0x7f, 0x96),
+};
+
 pub fn font_sans_medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("sans-medium".into()))
 }
@@ -405,23 +543,41 @@ pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
     let p = match mode {
         ThemeMode::Clean => PALETTE,
         ThemeMode::NeoBrutal => NEO_PALETTE,
+        ThemeMode::GlassLight => GLASS_LIGHT_PALETTE,
+        ThemeMode::GlassDark => GLASS_DARK_PALETTE,
     };
     let neo = mode == ThemeMode::NeoBrutal;
+    let glass = matches!(mode, ThemeMode::GlassLight | ThemeMode::GlassDark);
+    let dark = mode == ThemeMode::GlassDark;
     let radius = if neo {
         CornerRadius::ZERO
+    } else if glass {
+        CornerRadius::same(8)
     } else {
         CornerRadius::same(6)
     };
     let stroke_w = if neo { stroke::NEO } else { stroke::THIN };
 
-    let mut visuals = Visuals::light();
+    let mut visuals = if dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
     visuals.panel_fill = p.bg;
-    visuals.window_fill = p.bg;
-    visuals.extreme_bg_color = if neo { Color32::WHITE } else { p.bg };
+    visuals.window_fill = p.panel;
+    visuals.extreme_bg_color = if neo {
+        Color32::WHITE
+    } else if dark {
+        Color32::from_rgb(0x0d, 0x10, 0x17)
+    } else {
+        p.bg
+    };
     visuals.faint_bg_color = p.sidebar;
     visuals.override_text_color = Some(p.text);
     visuals.selection.bg_fill = if neo {
         Color32::from_rgb(0xff, 0xe1, 0x35)
+    } else if dark {
+        Color32::from_rgba_unmultiplied(0x0a, 0x84, 0xff, 72)
     } else {
         Color32::from_rgba_unmultiplied(0x1f, 0x5f, 0xd1, 46)
     };
@@ -432,12 +588,25 @@ pub fn apply_visuals(ctx: &Context, mode: ThemeMode) {
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
     visuals.widgets.noninteractive.corner_radius = radius;
 
-    visuals.widgets.inactive.bg_fill = if neo { Color32::WHITE } else { p.bg };
-    visuals.widgets.inactive.weak_bg_fill = if neo { Color32::WHITE } else { p.bg };
+    let inactive_fill = if neo {
+        Color32::WHITE
+    } else if glass && !dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+    } else if dark {
+        Color32::from_rgba_unmultiplied(36, 44, 60, 210)
+    } else {
+        p.bg
+    };
+    visuals.widgets.inactive.bg_fill = inactive_fill;
+    visuals.widgets.inactive.weak_bg_fill = inactive_fill;
     visuals.widgets.inactive.bg_stroke = Stroke::new(
         stroke_w,
         if neo {
             p.border
+        } else if dark {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+        } else if glass {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 220)
         } else {
             Color32::from_rgb(0xd5, 0xdb, 0xe5)
         },
@@ -534,17 +703,13 @@ pub fn env_badge(ui: &mut Ui, env: Environment) {
 }
 
 pub fn theme_toggle_button(ui: &mut Ui) -> Response {
-    let neo = is_neo();
-    let label = if neo { "BRUTAL!!" } else { "CLEAN" };
-    let resp = secondary_button(ui, label);
+    let mode = theme_mode();
+    let next = mode.toggle();
+    let resp = secondary_button(ui, mode.short_label());
     if resp.clicked() {
-        set_theme_mode(ui.ctx(), theme_mode().toggle());
+        set_theme_mode(ui.ctx(), next);
     }
-    resp.on_hover_text(if neo {
-        "Ganti ke Clean Light"
-    } else {
-        "Ganti ke Neo-Brutalism"
-    })
+    resp.on_hover_text(i18n::switch_theme_label(next.label()))
 }
 
 pub fn primary_button(ui: &mut Ui, label: &str) -> Response {
@@ -597,7 +762,13 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
     } else {
         crate::ui::fx::lerp_color(p.accent, p.accent_hover, hover_t)
     };
-    let radius = CornerRadius::same(if neo { 0 } else { 5 });
+    let radius = CornerRadius::same(if neo {
+        0
+    } else if is_glass() {
+        8
+    } else {
+        5
+    });
 
     let draw_rect = if neo {
         // Hard brutalist shadow drawn outside the layout rect so baseline stays aligned.
@@ -619,6 +790,13 @@ pub fn primary_button_busy(ui: &mut Ui, label: &str, busy: bool) -> Response {
             draw_rect,
             radius,
             Stroke::new(stroke::NEO, p.border),
+            egui::StrokeKind::Inside,
+        );
+    } else if is_glass() {
+        ui.painter().rect_stroke(
+            draw_rect,
+            radius,
+            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 86)),
             egui::StrokeKind::Inside,
         );
     }
@@ -669,10 +847,39 @@ pub fn secondary_button_sized(ui: &mut Ui, label: &str, min_w: f32, height: f32)
         resp.is_pointer_button_down_on(),
         0.07,
     );
-    let radius = CornerRadius::same(if neo { 0 } else { 5 });
-    let bg = crate::ui::fx::lerp_color(if neo { Color32::WHITE } else { p.bg }, p.hover, hover_t);
+    let glass = is_glass();
+    let dark = is_dark();
+    let radius = CornerRadius::same(if neo {
+        0
+    } else if glass {
+        8
+    } else {
+        5
+    });
+    let base_bg = if neo {
+        Color32::WHITE
+    } else if glass && !dark {
+        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
+    } else if dark {
+        Color32::from_rgba_unmultiplied(36, 44, 60, 210)
+    } else {
+        p.bg
+    };
+    let bg = crate::ui::fx::lerp_color(base_bg, p.hover, hover_t);
     let border = if neo {
         p.border
+    } else if dark {
+        crate::ui::fx::lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 76),
+            hover_t,
+        )
+    } else if glass {
+        crate::ui::fx::lerp_color(
+            Color32::from_rgba_unmultiplied(200, 212, 232, 220),
+            p.accent,
+            hover_t * 0.6,
+        )
     } else {
         crate::ui::fx::lerp_color(
             Color32::from_rgb(0xcf, 0xd6, 0xe2),
@@ -781,7 +988,7 @@ pub fn animate_tab_underline(
         egui::pos2(x + w, bottom_y),
     );
     ui.painter()
-        .rect_filled(underline, CornerRadius::ZERO, PALETTE.accent);
+        .rect_filled(underline, CornerRadius::ZERO, palette().accent);
 }
 
 /// Draws a compact native spinner beside muted status text.

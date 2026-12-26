@@ -6,6 +6,7 @@ use egui::{
 };
 
 use crate::app::{DbClientApp, Screen};
+use crate::i18n;
 use crate::theme::{
     border_width, font, font_mono, font_sans_medium, font_sans_semibold, is_neo, palette,
     set_theme_mode, shortcut_label, stroke, theme_mode,
@@ -49,70 +50,71 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         return;
     }
 
+    let t = i18n::tr();
     let mut items = Vec::new();
     // Quick screen & editor actions (connection-scoped when offline)
     if app.is_live_connection {
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Buka Data Grid".into(),
+            category: t.cat_action,
+            label: t.pal_open_grid.into(),
             hint: "Screen".into(),
             action: PaletteAction::SwitchScreen(Screen::DataGrid),
         });
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Buka SQL Editor".into(),
-            hint: "Cmd+E".into(),
+            category: t.cat_action,
+            label: t.pal_open_sql.into(),
+            hint: shortcut_label("E"),
             action: PaletteAction::SwitchScreen(Screen::SqlEditor),
         });
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Tab Query SQL baru".into(),
+            category: t.cat_action,
+            label: t.pal_new_sql_tab.into(),
             hint: "SQL".into(),
             action: PaletteAction::NewSqlTab,
         });
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Putus koneksi aktif".into(),
-            hint: "Disconnect".into(),
+            category: t.cat_action,
+            label: t.pal_disconnect.into(),
+            hint: t.disconnect.into(),
             action: PaletteAction::Disconnect,
         });
     }
     items.push(PaletteItem {
-        category: "Aksi",
-        label: "Kelola / Koneksi baru".into(),
-        hint: "Cmd+N".into(),
+        category: t.cat_action,
+        label: t.pal_manage_conn.into(),
+        hint: shortcut_label("N"),
         action: PaletteAction::SwitchScreen(Screen::Connections),
     });
     items.push(PaletteItem {
-        category: "Tema",
-        label: format!("Ganti tema ke {}", theme_mode().toggle().label()),
+        category: t.cat_theme,
+        label: i18n::switch_theme_label(theme_mode().toggle().label()),
         hint: "Theme".into(),
         action: PaletteAction::ToggleTheme,
     });
     if app.is_live_connection {
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Toggle Cell Inspector".into(),
+            category: t.cat_action,
+            label: t.pal_toggle_inspector.into(),
             hint: "Panel".into(),
             action: PaletteAction::ToggleInspector,
         });
         items.push(PaletteItem {
-            category: "Aksi",
-            label: "Toggle tampilan Data / Structure".into(),
+            category: t.cat_action,
+            label: t.pal_toggle_structure.into(),
             hint: "Schema".into(),
             action: PaletteAction::ToggleStructureView,
         });
     }
     items.push(PaletteItem {
-        category: "Bantuan",
-        label: "Shortcut Keyboard".into(),
-        hint: "Cmd+/".into(),
+        category: t.cat_help,
+        label: t.pal_shortcuts.into(),
+        hint: shortcut_label("/"),
         action: PaletteAction::ToggleShortcuts,
     });
     if app.is_live_connection && !app.active_table.is_empty() {
         items.push(PaletteItem {
-            category: "Aksi",
-            label: format!("Refresh tabel '{}'", app.active_table),
+            category: t.cat_action,
+            label: i18n::refresh_table_pal_label(&app.active_table),
             hint: "Reload".into(),
             action: PaletteAction::RefreshActiveTable,
         });
@@ -120,16 +122,16 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
 
     for tbl in &app.tables {
         items.push(PaletteItem {
-            category: "Tabel",
+            category: t.cat_table,
             label: format!("{}.{}", tbl.schema, tbl.name),
-            hint: format!("{} baris", tbl.estimated_rows),
+            hint: i18n::rows_count_i64(tbl.estimated_rows),
             action: PaletteAction::OpenTable(tbl.name.clone()),
         });
     }
 
     for conn in &app.connections {
         items.push(PaletteItem {
-            category: "Koneksi",
+            category: t.cat_connection,
             label: conn.name.clone(),
             hint: format!("{} · {}", conn.kind.label(), conn.environment.label()),
             action: PaletteAction::ConnectSaved(conn.id.clone()),
@@ -246,7 +248,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                                 let te = ui.add(
                                     TextEdit::singleline(&mut app.palette_query)
                                         .frame(egui::Frame::NONE)
-                                        .hint_text("Cari tabel, koneksi, atau perintah...")
+                                        .hint_text(t.pal_search_hint)
                                         .font(font_sans_medium(14.0))
                                         .desired_width(modal_w - 76.0),
                                 );
@@ -273,7 +275,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                                 ui.vertical_centered(|ui| {
                                     ui.add_space(16.0);
                                     ui.label(
-                                        RichText::new("Tidak ada hasil cocok")
+                                        RichText::new(t.pal_no_results)
                                             .font(font_sans_medium(12.5))
                                             .color(p.muted),
                                     );
@@ -377,7 +379,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                         .show(ui, |ui| {
                             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                                 ui.label(
-                                    RichText::new("↑↓ Navigasi  ·  Enter Pilih  ·  Esc Tutup")
+                                    RichText::new(t.pal_footer_hint)
                                         .font(font_sans_medium(11.0))
                                         .color(p.muted),
                                 );
@@ -422,7 +424,7 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
             PaletteAction::ToggleTheme => {
                 let next = theme_mode().toggle();
                 set_theme_mode(ctx, next);
-                app.show_toast(format!("Tema: {}", next.label()), false);
+                app.show_toast(i18n::theme_toast(next.label()), false);
             }
             PaletteAction::ToggleInspector => {
                 app.set_screen(Screen::DataGrid);
