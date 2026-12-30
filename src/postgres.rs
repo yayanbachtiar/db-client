@@ -135,7 +135,7 @@ impl PostgresDriver {
         // and emits every filter value, limit, and offset as `$n` bind parameters.
         let mut query = sqlx::query(sqlx::AssertSqlSafe(built.sql.as_str()));
         for val in &built.filter_params {
-            query = query.bind(val);
+            query = bind_pg_json(query, val);
         }
         query = query.bind(built.limit).bind(built.offset);
 
@@ -156,6 +156,27 @@ impl PostgresDriver {
             row_count,
             execution_ms: start.elapsed().as_millis() as u64,
         })
+    }
+}
+
+fn bind_pg_json<'q>(
+    query: sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    param: &'q serde_json::Value,
+) -> sqlx::query::Query<'q, sqlx::Postgres, sqlx::postgres::PgArguments> {
+    match param {
+        serde_json::Value::Null => query.bind(None::<String>),
+        serde_json::Value::Bool(b) => query.bind(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                query.bind(i)
+            } else if let Some(f) = n.as_f64() {
+                query.bind(f)
+            } else {
+                query.bind(n.to_string())
+            }
+        }
+        serde_json::Value::String(s) => query.bind(s.as_str()),
+        other => query.bind(other.to_string()),
     }
 }
 
@@ -259,42 +280,154 @@ impl DbDriver for PostgresDriver {
         if trimmed.is_empty() {
             return Err(AppError::Validation("Query SQL tidak boleh kosong".into()));
         }
+
+        let statements = crate::sql_script::split_statements(trimmed);
+        if statements.is_empty() {
+            return Err(AppError::Validation("Query SQL tidak boleh kosong".into()));
+        }
+
         let start = Instant::now();
-        // Safe: this runs user-authored SQL from the SQL editor; production pools
-        // enforce `SET default_transaction_read_only = on` at connection level.
-        let pg_rows = sqlx::query(sqlx::AssertSqlSafe(trimmed))
-            .fetch_all(&self.pool)
+        let mut conn = self
+            .pool
+            .acquire()
             .await
             .map_err(|e| AppError::Database(e.to_string()))?;
 
-        let columns = pg_rows
-            .first()
-            .map(|row| {
-                row.columns()
-                    .iter()
-                    .map(|col| {
-                        let data_type = col.type_info().name().to_string();
-                        let is_numeric = is_numeric_pg_type(&data_type);
-                        ColumnInfo {
-                            name: col.name().to_string(),
-                            data_type,
-                            is_primary_key: false,
-                            is_numeric,
+        let mut in_explicit_tx = false;
+        let mut last_rows_result: Option<(Vec<ColumnInfo>, Vec<Vec<serde_json::Value>>)> = None;
+        let mut summary_rows: Vec<Vec<serde_json::Value>> = Vec::new();
+        let is_multi = statements.len() > 1;
+
+        for (idx, stmt) in statements.iter().enumerate() {
+            let kw = crate::sql_script::leading_keyword(&stmt.text);
+            let is_tx_start = crate::sql_script::is_transaction_start(&stmt.text);
+            let is_tx_end = crate::sql_script::is_transaction_end(&stmt.text);
+            let upper = stmt.text.to_ascii_uppercase();
+            let expects_rows = matches!(
+                kw.as_str(),
+                "SELECT" | "WITH" | "SHOW" | "EXPLAIN" | "VALUES" | "TABLE"
+            ) || upper.contains("RETURNING");
+
+            // Safe: runs user-authored SQL via PostgreSQL simple query protocol (`raw_sql`)
+            // on a single connection so multi-statement scripts and explicit transactions work.
+            let exec_res = if expects_rows {
+                match sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.text.as_str()))
+                    .fetch_all(&mut *conn)
+                    .await
+                {
+                    Ok(pg_rows) => {
+                        let columns = pg_rows
+                            .first()
+                            .map(|row| {
+                                row.columns()
+                                    .iter()
+                                    .map(|col| {
+                                        let data_type = col.type_info().name().to_string();
+                                        let is_numeric = is_numeric_pg_type(&data_type);
+                                        ColumnInfo {
+                                            name: col.name().to_string(),
+                                            data_type,
+                                            is_primary_key: false,
+                                            is_numeric,
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let rows: Vec<Vec<serde_json::Value>> =
+                            pg_rows.iter().map(decode_pg_row).collect();
+                        let count = rows.len();
+                        last_rows_result = Some((columns, rows));
+                        summary_rows.push(vec![
+                            serde_json::Value::Number((idx as u64 + 1).into()),
+                            serde_json::Value::String(crate::sql_script::statement_preview(&stmt.text, 56)),
+                            serde_json::Value::String("OK".into()),
+                            serde_json::Value::Number((count as u64).into()),
+                        ]);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                match sqlx::raw_sql(sqlx::AssertSqlSafe(stmt.text.as_str()))
+                    .execute(&mut *conn)
+                    .await
+                {
+                    Ok(done) => {
+                        if is_tx_start {
+                            in_explicit_tx = true;
+                        } else if is_tx_end {
+                            in_explicit_tx = false;
                         }
-                    })
-                    .collect()
+                        summary_rows.push(vec![
+                            serde_json::Value::Number((idx as u64 + 1).into()),
+                            serde_json::Value::String(crate::sql_script::statement_preview(&stmt.text, 56)),
+                            serde_json::Value::String("OK".into()),
+                            serde_json::Value::Number(done.rows_affected().into()),
+                        ]);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+
+            if let Err(e) = exec_res {
+                if in_explicit_tx {
+                    let _ = sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await;
+                }
+                let prefix = if is_multi {
+                    format!("Statement #{} ({}) gagal: ", idx + 1, crate::sql_script::leading_keyword(&stmt.text))
+                } else {
+                    String::new()
+                };
+                return Err(AppError::Database(format!("{prefix}{e}")));
+            }
+        }
+
+        let execution_ms = start.elapsed().as_millis() as u64;
+        if let Some((columns, rows)) = last_rows_result {
+            let row_count = rows.len();
+            Ok(QueryResult {
+                columns,
+                rows,
+                row_count,
+                execution_ms,
             })
-            .unwrap_or_default();
-
-        let rows: Vec<Vec<serde_json::Value>> = pg_rows.iter().map(decode_pg_row).collect();
-        let row_count = rows.len();
-
-        Ok(QueryResult {
-            columns,
-            rows,
-            row_count,
-            execution_ms: start.elapsed().as_millis() as u64,
-        })
+        } else {
+            let columns = vec![
+                ColumnInfo {
+                    name: "#".into(),
+                    data_type: "int".into(),
+                    is_primary_key: false,
+                    is_numeric: true,
+                },
+                ColumnInfo {
+                    name: "statement".into(),
+                    data_type: "text".into(),
+                    is_primary_key: false,
+                    is_numeric: false,
+                },
+                ColumnInfo {
+                    name: "status".into(),
+                    data_type: "text".into(),
+                    is_primary_key: false,
+                    is_numeric: false,
+                },
+                ColumnInfo {
+                    name: "affected_rows".into(),
+                    data_type: "bigint".into(),
+                    is_primary_key: false,
+                    is_numeric: true,
+                },
+            ];
+            let row_count = summary_rows.len();
+            Ok(QueryResult {
+                columns,
+                rows: summary_rows,
+                row_count,
+                execution_ms,
+            })
+        }
     }
 
     fn set_write_unlocked(&self, unlocked: bool) {
@@ -338,21 +471,7 @@ impl DbDriver for PostgresDriver {
             // and binds every value via `$n` placeholders.
             let mut query = sqlx::query(sqlx::AssertSqlSafe(stmt.sql.as_str()));
             for param in &stmt.params {
-                query = match param {
-                    serde_json::Value::Null => query.bind(None::<String>),
-                    serde_json::Value::Bool(b) => query.bind(*b),
-                    serde_json::Value::Number(n) => {
-                        if let Some(i) = n.as_i64() {
-                            query.bind(i)
-                        } else if let Some(f) = n.as_f64() {
-                            query.bind(f)
-                        } else {
-                            query.bind(n.to_string())
-                        }
-                    }
-                    serde_json::Value::String(s) => query.bind(s.as_str()),
-                    other => query.bind(other.to_string()),
-                };
+                query = bind_pg_json(query, param);
             }
 
             let res = match query.execute(&mut *tx).await {

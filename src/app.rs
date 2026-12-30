@@ -16,6 +16,7 @@ use crate::keychain;
 use crate::mock::{FilterChip, FilterOp, PendingEdit, QueryHistoryItem};
 use crate::mysql::MysqlDriver;
 use crate::postgres::{ConnectionTestResult, PostgresDriver};
+use crate::sqlite::SqliteDriver;
 use crate::store;
 use crate::theme::install_theme;
 use crate::ui;
@@ -24,6 +25,7 @@ use crate::ui;
 pub enum ActiveDriver {
     Postgres(PostgresDriver),
     Mysql(MysqlDriver),
+    Sqlite(SqliteDriver),
 }
 
 impl ActiveDriver {
@@ -34,6 +36,7 @@ impl ActiveDriver {
         match config.kind {
             DbKind::Postgres => PostgresDriver::test_connection(config, password).await,
             DbKind::Mysql => MysqlDriver::test_connection(config, password).await,
+            DbKind::Sqlite => SqliteDriver::test_connection(config, password).await,
         }
     }
 
@@ -45,6 +48,9 @@ impl ActiveDriver {
             DbKind::Mysql => MysqlDriver::connect(config, password)
                 .await
                 .map(Self::Mysql),
+            DbKind::Sqlite => SqliteDriver::connect(config, password)
+                .await
+                .map(Self::Sqlite),
         }
     }
 
@@ -52,6 +58,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.list_tables().await,
             Self::Mysql(d) => d.list_tables().await,
+            Self::Sqlite(d) => d.list_tables().await,
         }
     }
 
@@ -59,6 +66,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.list_columns(schema, table).await,
             Self::Mysql(d) => d.list_columns(schema, table).await,
+            Self::Sqlite(d) => d.list_columns(schema, table).await,
         }
     }
 
@@ -66,6 +74,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.fetch_table_page(req).await,
             Self::Mysql(d) => d.fetch_table_page(req).await,
+            Self::Sqlite(d) => d.fetch_table_page(req).await,
         }
     }
 
@@ -73,6 +82,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.query(sql).await,
             Self::Mysql(d) => d.query(sql).await,
+            Self::Sqlite(d) => d.query(sql).await,
         }
     }
 
@@ -80,6 +90,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.apply_changes(changes).await,
             Self::Mysql(d) => d.apply_changes(changes).await,
+            Self::Sqlite(d) => d.apply_changes(changes).await,
         }
     }
 
@@ -87,6 +98,7 @@ impl ActiveDriver {
         match self {
             Self::Postgres(d) => d.set_write_unlocked(unlocked),
             Self::Mysql(d) => d.set_write_unlocked(unlocked),
+            Self::Sqlite(d) => d.set_write_unlocked(unlocked),
         }
     }
 }
@@ -185,6 +197,33 @@ impl Default for ConnectionForm {
 
 impl ConnectionForm {
     pub fn to_config(&self, id: String) -> Result<ConnectionConfig, AppError> {
+        if self.kind == DbKind::Sqlite {
+            let db_path = self.database.trim().to_string();
+            if db_path.is_empty() {
+                return Err(AppError::Validation(
+                    "Path file SQLite tidak boleh kosong".into(),
+                ));
+            }
+            let name = if self.name.trim().is_empty() {
+                std::path::Path::new(&db_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sqlite_db")
+                    .to_string()
+            } else {
+                self.name.trim().to_string()
+            };
+            return Ok(ConnectionConfig {
+                id,
+                name,
+                kind: DbKind::Sqlite,
+                host: String::new(),
+                port: 0,
+                database: db_path,
+                username: String::new(),
+                environment: self.environment,
+            });
+        }
         let port = self
             .port
             .trim()
@@ -227,6 +266,7 @@ pub struct ConnectionSession {
     pub active_sql_tab_id: u64,
     pub next_sql_tab_id: u64,
     pub filters_by_table: HashMap<String, Vec<FilterChip>>,
+    pub raw_where_by_table: HashMap<String, String>,
     pub tables: Vec<TableInfo>,
     pub open_tabs: Vec<String>,
     pub active_schema: String,
@@ -246,6 +286,7 @@ pub struct ConnectionSession {
     pub pending_deletes: Vec<(String, String, String)>,
     pub pending_inserts: Vec<(String, Vec<(String, String)>)>,
     pub prod_write_unlocked: bool,
+    pub privacy_mask_enabled: bool,
 }
 
 impl Default for ConnectionSession {
@@ -266,6 +307,7 @@ impl Default for ConnectionSession {
             active_sql_tab_id: 1,
             next_sql_tab_id: 2,
             filters_by_table: HashMap::new(),
+            raw_where_by_table: HashMap::new(),
             tables: Vec::new(),
             open_tabs: Vec::new(),
             active_schema: String::new(),
@@ -285,6 +327,7 @@ impl Default for ConnectionSession {
             pending_deletes: Vec::new(),
             pending_inserts: Vec::new(),
             prod_write_unlocked: false,
+            privacy_mask_enabled: false,
         }
     }
 }
@@ -334,6 +377,9 @@ pub struct DbClientApp {
     pub live_rows: Vec<Vec<String>>,
     pub pending_page_reload: bool,
     pub filters_by_table: HashMap<String, Vec<FilterChip>>,
+    pub raw_where_by_table: HashMap<String, String>,
+    pub show_raw_where: bool,
+    pub raw_where_draft: String,
     pub next_filter_id: u64,
     pub adding_filter: bool,
     pub new_filter_col: String,
@@ -382,6 +428,18 @@ pub struct DbClientApp {
     pub pending_delete_conn: Option<(String, String)>,   // (id, name)
     pub pending_conn_action: Option<PendingConnAction>,
     pub sessions_by_conn: HashMap<String, ConnectionSession>,
+    pub workspaces_by_conn: HashMap<String, store::WorkspaceSnapshot>,
+    pub workspace_dirty: bool,
+    pub workspace_dirty_since: Option<Instant>,
+    pub renaming_sql_tab: Option<(u64, String)>,
+
+    // Privacy / PII data masking
+    pub mask_rules: Vec<crate::masking::MaskRule>,
+    pub mask_on_production: bool,
+    pub mask_exports: bool,
+    pub privacy_mask_enabled: bool,
+    pub new_mask_pattern: String,
+    pub new_mask_strategy: crate::masking::MaskStrategy,
 
     // Connections screen state
     pub conn_form: ConnectionForm,
@@ -455,6 +513,9 @@ impl DbClientApp {
             live_rows: Vec::new(),
             pending_page_reload: false,
             filters_by_table: HashMap::new(),
+            raw_where_by_table: HashMap::new(),
+            show_raw_where: false,
+            raw_where_draft: String::new(),
             next_filter_id: 1,
             adding_filter: false,
             new_filter_col: String::new(),
@@ -514,6 +575,16 @@ impl DbClientApp {
             pending_delete_conn: None,
             pending_conn_action: None,
             sessions_by_conn: HashMap::new(),
+            workspaces_by_conn: store::load_workspaces(),
+            workspace_dirty: false,
+            workspace_dirty_since: None,
+            renaming_sql_tab: None,
+            mask_rules: settings.mask_rules,
+            mask_on_production: settings.mask_on_production,
+            mask_exports: settings.mask_exports,
+            privacy_mask_enabled: false,
+            new_mask_pattern: String::new(),
+            new_mask_strategy: crate::masking::MaskStrategy::Partial,
             conn_form: ConnectionForm::default(),
             conn_url_input: String::new(),
             editing_conn_id: None,
@@ -552,10 +623,79 @@ impl DbClientApp {
         self.pending_edits.len() + self.pending_deletes.len() + self.pending_inserts.len()
     }
 
+    pub fn mark_workspace_dirty(&mut self) {
+        if self.active_connection_id.is_empty() {
+            return;
+        }
+        self.workspace_dirty = true;
+        self.workspace_dirty_since = Some(Instant::now());
+    }
+
+    fn current_workspace_snapshot(&self) -> store::WorkspaceSnapshot {
+        store::WorkspaceSnapshot {
+            sql_tabs: self
+                .sql_tabs
+                .iter()
+                .map(|t| store::PersistedSqlTab {
+                    id: t.id,
+                    title: t.title.clone(),
+                    sql: t.sql.clone(),
+                })
+                .collect(),
+            active_sql_tab_id: self.active_sql_tab_id,
+            next_sql_tab_id: self.next_sql_tab_id,
+            open_tabs: self.open_tabs.clone(),
+            active_table: self.active_table.clone(),
+        }
+    }
+
+    pub fn flush_workspace_if_dirty(&mut self, force: bool) {
+        if !self.workspace_dirty {
+            return;
+        }
+        if !force
+            && self
+                .workspace_dirty_since
+                .is_some_and(|at| at.elapsed() < std::time::Duration::from_millis(1500))
+        {
+            return;
+        }
+        if !self.active_connection_id.is_empty() {
+            let snap = self.current_workspace_snapshot();
+            self.workspaces_by_conn
+                .insert(self.active_connection_id.clone(), snap);
+            let _ = store::save_workspaces(&self.workspaces_by_conn);
+        }
+        self.workspace_dirty = false;
+        self.workspace_dirty_since = None;
+    }
+
+    pub fn begin_rename_sql_tab(&mut self, id: u64) {
+        if let Some(tab) = self.sql_tabs.iter().find(|t| t.id == id) {
+            self.renaming_sql_tab = Some((id, tab.title.clone()));
+        }
+    }
+
+    pub fn rename_sql_tab(&mut self, id: u64, raw_title: &str) {
+        let next_title = normalize_sql_tab_title(id, raw_title);
+        if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == id)
+            && tab.title != next_title
+        {
+            tab.title = next_title;
+            self.mark_workspace_dirty();
+        }
+        self.renaming_sql_tab = None;
+    }
+
     fn save_current_session(&mut self) {
         if self.active_connection_id.is_empty() {
             return;
         }
+        let snap = self.current_workspace_snapshot();
+        self.workspaces_by_conn
+            .insert(self.active_connection_id.clone(), snap);
+        self.workspace_dirty = true;
+        self.flush_workspace_if_dirty(true);
         self.sessions_by_conn.insert(
             self.active_connection_id.clone(),
             ConnectionSession {
@@ -563,6 +703,7 @@ impl DbClientApp {
                 active_sql_tab_id: self.active_sql_tab_id,
                 next_sql_tab_id: self.next_sql_tab_id,
                 filters_by_table: self.filters_by_table.clone(),
+                raw_where_by_table: self.raw_where_by_table.clone(),
                 tables: self.tables.clone(),
                 open_tabs: self.open_tabs.clone(),
                 active_schema: self.active_schema.clone(),
@@ -582,20 +723,27 @@ impl DbClientApp {
                 pending_deletes: self.pending_deletes.clone(),
                 pending_inserts: self.pending_inserts.clone(),
                 prod_write_unlocked: self.prod_write_unlocked,
+                privacy_mask_enabled: self.privacy_mask_enabled,
             },
         );
     }
 
     fn load_session_for(&mut self, conn_id: &str) {
-        let session = self
-            .sessions_by_conn
-            .get(conn_id)
-            .cloned()
-            .unwrap_or_default();
+        let session = if let Some(in_mem) = self.sessions_by_conn.get(conn_id) {
+            in_mem.clone()
+        } else if let Some(ws) = self.workspaces_by_conn.get(conn_id) {
+            hydrate_session_from_workspace(ws)
+        } else {
+            ConnectionSession::default()
+        };
+        self.renaming_sql_tab = None;
         self.sql_tabs = session.sql_tabs;
         self.active_sql_tab_id = session.active_sql_tab_id;
         self.next_sql_tab_id = session.next_sql_tab_id;
         self.filters_by_table = session.filters_by_table;
+        self.raw_where_by_table = session.raw_where_by_table;
+        self.show_raw_where = false;
+        self.raw_where_draft.clear();
         self.tables = session.tables;
         self.open_tabs = session.open_tabs;
         self.active_schema = session.active_schema;
@@ -615,6 +763,79 @@ impl DbClientApp {
         self.pending_deletes = session.pending_deletes;
         self.pending_inserts = session.pending_inserts;
         self.prod_write_unlocked = session.prod_write_unlocked;
+        self.privacy_mask_enabled = session.privacy_mask_enabled;
+    }
+
+    pub fn toggle_privacy_mask(&mut self) {
+        self.privacy_mask_enabled = !self.privacy_mask_enabled;
+        let msg = if self.privacy_mask_enabled {
+            i18n::tr().toast_privacy_mask_on
+        } else {
+            i18n::tr().toast_privacy_mask_off
+        };
+        self.show_toast(msg, false);
+    }
+
+    pub fn effective_mask_rule(&self, col_name: &str) -> Option<&crate::masking::MaskRule> {
+        if !self.privacy_mask_enabled {
+            return None;
+        }
+        crate::masking::match_column_rule(col_name, &self.mask_rules)
+    }
+
+    pub fn mask_display_value(&self, col_name: &str, raw: &str) -> String {
+        if let Some(rule) = self.effective_mask_rule(col_name) {
+            crate::masking::mask_value(raw, rule.strategy)
+        } else {
+            raw.to_string()
+        }
+    }
+
+    pub fn exports_masked(&self) -> bool {
+        self.privacy_mask_enabled && self.mask_exports
+    }
+
+    pub fn mask_export_cell(&self, col_name: &str, raw: &str) -> String {
+        if self.exports_masked() {
+            self.mask_display_value(col_name, raw)
+        } else {
+            raw.to_string()
+        }
+    }
+
+    pub fn mask_rows_for_export(
+        &self,
+        cols: &[ColumnInfo],
+        rows: &[Vec<String>],
+    ) -> Vec<Vec<String>> {
+        if !self.exports_masked() {
+            return rows.to_vec();
+        }
+        let col_strategies: Vec<Option<crate::masking::MaskStrategy>> = cols
+            .iter()
+            .map(|c| {
+                crate::masking::match_column_rule(&c.name, &self.mask_rules).map(|r| r.strategy)
+            })
+            .collect();
+        rows.iter()
+            .map(|row| {
+                row.iter()
+                    .enumerate()
+                    .map(|(idx, val)| match col_strategies.get(idx).copied().flatten() {
+                        Some(strategy) => crate::masking::mask_value(val, strategy),
+                        None => val.clone(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    pub fn persist_mask_settings(&self) {
+        let mut settings = store::load_settings();
+        settings.mask_rules = self.mask_rules.clone();
+        settings.mask_on_production = self.mask_on_production;
+        settings.mask_exports = self.mask_exports;
+        let _ = store::save_settings(&settings);
     }
 
     pub fn is_connection_open(&self, id: &str) -> bool {
@@ -865,6 +1086,9 @@ impl DbClientApp {
         let _ = store::save_connections(&self.connections);
         let _ = keychain::delete_password(id);
         self.sessions_by_conn.remove(id);
+        if self.workspaces_by_conn.remove(id).is_some() {
+            let _ = store::save_workspaces(&self.workspaces_by_conn);
+        }
         if self.editing_conn_id.as_deref() == Some(id) {
             self.editing_conn_id = None;
             self.conn_form = ConnectionForm::default();
@@ -975,19 +1199,30 @@ impl DbClientApp {
         if self.active_table.is_empty() {
             return;
         }
+        let cols = self.active_columns();
         let filters = self
             .current_filters()
             .into_iter()
-            .map(|f| TableFilter {
-                column: f.column,
-                operator: f.operator.symbol().to_string(),
-                value: f.value,
+            .map(|f| {
+                let col_meta = cols.iter().find(|c| c.name == f.column);
+                TableFilter {
+                    column: f.column,
+                    operator: f.operator.symbol().to_string(),
+                    value: f.value,
+                    is_numeric: col_meta.is_some_and(|c| c.is_numeric),
+                    data_type: col_meta.map(|c| c.data_type.clone()),
+                }
             })
             .collect();
+        let raw_where = self
+            .current_raw_where()
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty());
         let req = TablePageRequest {
             schema: self.active_schema.clone(),
             table: self.active_table.clone(),
             filters,
+            raw_where,
             sort_column: self.sort_column.clone(),
             sort_direction: if self.sort_desc {
                 SortDirection::Desc
@@ -1049,8 +1284,15 @@ impl DbClientApp {
                     if !self.open_connections.iter().any(|id| id == &config.id) {
                         self.open_connections.push(config.id.clone());
                     }
+                    let had_session = self.sessions_by_conn.contains_key(&config.id);
                     self.active_connection_id = config.id.clone();
                     self.load_session_for(&config.id);
+                    if !had_session
+                        && self.mask_on_production
+                        && config.environment == crate::driver::Environment::Production
+                    {
+                        self.privacy_mask_enabled = true;
+                    }
                     self.active_driver = Some(driver_clone.clone());
                     self.is_live_connection = true;
                     self.conn_feedback = None;
@@ -1080,8 +1322,25 @@ impl DbClientApp {
                     self.adding_row = false;
                     self.show_diff_drawer = false;
                     self.editing_cell = None;
-                    self.open_tabs.clear();
-                    if let Some(first) = self.tables.first().cloned() {
+                    // Preserve any restored open_tabs that still exist on the server.
+                    let restored_tabs: Vec<String> = self
+                        .open_tabs
+                        .iter()
+                        .filter(|name| self.tables.iter().any(|t| &t.name == *name))
+                        .cloned()
+                        .collect();
+                    let restored_active = if !self.active_table.is_empty()
+                        && self.tables.iter().any(|t| t.name == self.active_table)
+                    {
+                        Some(self.active_table.clone())
+                    } else {
+                        restored_tabs.first().cloned()
+                    };
+                    self.open_tabs = restored_tabs;
+                    if let Some(target) = restored_active {
+                        self.select_table(&target);
+                        self.pending_page_reload = true;
+                    } else if let Some(first) = self.tables.first().cloned() {
                         self.active_schema = first.schema.clone();
                         self.select_table(&first.name);
                         self.pending_page_reload = true;
@@ -1326,6 +1585,7 @@ impl DbClientApp {
                     self.live_rows.clear();
                 }
             }
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1334,6 +1594,7 @@ impl DbClientApp {
         if self.active_table != keep && self.open_tabs.iter().any(|t| t == keep) {
             self.select_table(keep);
         }
+        self.mark_workspace_dirty();
     }
 
     pub fn close_right_table_tabs(&mut self, table: &str) {
@@ -1342,6 +1603,7 @@ impl DbClientApp {
             if !self.open_tabs.iter().any(|t| t == &self.active_table) {
                 self.select_table(table);
             }
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1351,6 +1613,7 @@ impl DbClientApp {
             if !self.open_tabs.iter().any(|t| t == &self.active_table) {
                 self.select_table(table);
             }
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1359,6 +1622,7 @@ impl DbClientApp {
         self.active_table.clear();
         self.live_columns.clear();
         self.live_rows.clear();
+        self.mark_workspace_dirty();
     }
 
     pub fn save_current_query(&mut self) {
@@ -1403,6 +1667,7 @@ impl DbClientApp {
         if !self.open_tabs.iter().any(|t| t == table) {
             self.open_tabs.push(table.to_string());
         }
+        self.mark_workspace_dirty();
         if self.is_live_connection {
             self.pending_page_reload = true;
         }
@@ -1413,6 +1678,38 @@ impl DbClientApp {
             .get(&self.active_table)
             .cloned()
             .unwrap_or_default()
+    }
+
+    pub fn current_raw_where(&self) -> Option<&str> {
+        self.raw_where_by_table
+            .get(&self.active_table)
+            .map(String::as_str)
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub fn apply_raw_where(&mut self, raw: &str) {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            self.raw_where_by_table.remove(&self.active_table);
+        } else {
+            self.raw_where_by_table
+                .insert(self.active_table.clone(), trimmed.to_string());
+        }
+        self.show_raw_where = false;
+        self.page = 1;
+        if self.is_live_connection {
+            self.pending_page_reload = true;
+        }
+    }
+
+    pub fn clear_raw_where(&mut self) {
+        self.raw_where_by_table.remove(&self.active_table);
+        self.raw_where_draft.clear();
+        self.show_raw_where = false;
+        self.page = 1;
+        if self.is_live_connection {
+            self.pending_page_reload = true;
+        }
     }
 
     pub fn add_filter(&mut self, chip: FilterChip) {
@@ -1775,6 +2072,7 @@ impl DbClientApp {
             is_live: self.is_live_connection,
         });
         self.active_sql_tab_id = id;
+        self.mark_workspace_dirty();
     }
 
     pub fn duplicate_active_sql_tab(&mut self) {
@@ -1794,6 +2092,7 @@ impl DbClientApp {
             is_live: src.is_live,
         });
         self.active_sql_tab_id = id;
+        self.mark_workspace_dirty();
         self.show_toast(i18n::tr().toast_tab_duplicated, false);
     }
 
@@ -1813,6 +2112,10 @@ impl DbClientApp {
                 let next_idx = pos.min(self.sql_tabs.len() - 1);
                 self.active_sql_tab_id = self.sql_tabs[next_idx].id;
             }
+            if self.renaming_sql_tab.as_ref().is_some_and(|(rid, _)| *rid == id) {
+                self.renaming_sql_tab = None;
+            }
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1821,6 +2124,8 @@ impl DbClientApp {
         if !self.sql_tabs.is_empty() {
             self.active_sql_tab_id = keep_id;
         }
+        self.renaming_sql_tab = None;
+        self.mark_workspace_dirty();
     }
 
     pub fn close_right_sql_tabs(&mut self, id: u64) {
@@ -1829,6 +2134,8 @@ impl DbClientApp {
             if !self.sql_tabs.iter().any(|t| t.id == self.active_sql_tab_id) {
                 self.active_sql_tab_id = id;
             }
+            self.renaming_sql_tab = None;
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1838,6 +2145,8 @@ impl DbClientApp {
             if !self.sql_tabs.iter().any(|t| t.id == self.active_sql_tab_id) {
                 self.active_sql_tab_id = id;
             }
+            self.renaming_sql_tab = None;
+            self.mark_workspace_dirty();
         }
     }
 
@@ -1922,6 +2231,13 @@ impl DbClientApp {
                 self.show_toast(i18n::refreshing_table_toast(&self.active_table), false);
             }
         } else if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                egui::Key::M,
+            ))
+        }) {
+            self.toggle_privacy_mask();
+        } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
         }) {
             if self.is_live_connection {
@@ -1954,6 +2270,13 @@ fn matches_filter(cols: &[ColumnInfo], row: &[String], filter: &FilterChip) -> b
         FilterOp::Gte => num_cmp.map_or_else(|| raw.as_str() >= target, |(a, b)| a >= b),
         FilterOp::Lte => num_cmp.map_or_else(|| raw.as_str() <= target, |(a, b)| a <= b),
         FilterOp::Ilike => raw.to_lowercase().contains(&target.to_lowercase()),
+        FilterOp::In => target
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|v| raw.eq_ignore_ascii_case(v)),
+        FilterOp::IsNull => raw.eq_ignore_ascii_case("NULL"),
+        FilterOp::IsNotNull => !raw.eq_ignore_ascii_case("NULL"),
     }
 }
 
@@ -2039,6 +2362,69 @@ fn json_value_to_display(value: serde_json::Value) -> String {
     }
 }
 
+/// Normalizes a renamed SQL tab title, falling back to `"Query {id}"` if empty.
+pub fn normalize_sql_tab_title(id: u64, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        format!("Query {id}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a fresh in-memory `ConnectionSession` from a persisted `WorkspaceSnapshot`.
+/// Always guarantees at least one SQL tab and a valid `active_sql_tab_id` / `next_sql_tab_id`.
+pub fn hydrate_session_from_workspace(ws: &store::WorkspaceSnapshot) -> ConnectionSession {
+    let mut sql_tabs: Vec<SqlTab> = ws
+        .sql_tabs
+        .iter()
+        .map(|t| SqlTab {
+            id: t.id,
+            title: normalize_sql_tab_title(t.id, &t.title),
+            sql: t.sql.clone(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            exec_ms: 0,
+            payload_bytes: 0,
+            running: false,
+            error: None,
+            is_live: false,
+        })
+        .collect();
+
+    if sql_tabs.is_empty() {
+        sql_tabs.push(SqlTab {
+            id: 1,
+            title: "Query 1".into(),
+            sql: String::new(),
+            columns: Vec::new(),
+            rows: Vec::new(),
+            exec_ms: 0,
+            payload_bytes: 0,
+            running: false,
+            error: None,
+            is_live: false,
+        });
+    }
+
+    let active_sql_tab_id = if sql_tabs.iter().any(|t| t.id == ws.active_sql_tab_id) {
+        ws.active_sql_tab_id
+    } else {
+        sql_tabs[0].id
+    };
+    let max_id = sql_tabs.iter().map(|t| t.id).max().unwrap_or(1);
+    let next_sql_tab_id = ws.next_sql_tab_id.max(max_id + 1).max(2);
+
+    ConnectionSession {
+        sql_tabs,
+        active_sql_tab_id,
+        next_sql_tab_id,
+        open_tabs: ws.open_tabs.clone(),
+        active_table: ws.active_table.clone(),
+        ..ConnectionSession::default()
+    }
+}
+
 /// Groups tables by schema preserving sorted schema and table order, filtering on `schema.name`.
 pub fn group_tables_by_schema(tables: &[TableInfo], query: &str) -> Vec<(String, Vec<TableInfo>)> {
     let q = query.trim().to_lowercase();
@@ -2072,6 +2458,7 @@ impl App for DbClientApp {
         self.vibrancy.sync(crate::theme::theme_mode(), false);
         let ctx = ui.ctx().clone();
         self.poll_async_events(&ctx);
+        self.flush_workspace_if_dirty(false);
         if self.pending_page_reload && self.is_live_connection {
             self.start_load_page(ctx.clone());
         }
@@ -2090,7 +2477,7 @@ impl App for DbClientApp {
         ui::fx::show_shortcuts_modal(&ctx, &mut self.show_shortcuts_modal);
 
         // TablePlus-style Settings dialog (Cmd+,)
-        ui::fx::show_settings_modal(&ctx, &mut self.show_settings_modal);
+        ui::fx::show_settings_modal(self, &ctx);
 
         // Production write unlock modal (verifies against OS Keychain password)
         if self.show_unlock_modal {
@@ -2267,6 +2654,10 @@ impl App for DbClientApp {
             }
         }
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_workspace_if_dirty(true);
+    }
 }
 
 #[cfg(test)]
@@ -2366,5 +2757,48 @@ mod tests {
         let filtered = group_tables_by_schema(&input, "public.ord");
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].1[0].name, "orders");
+    }
+
+    #[test]
+    fn normalize_sql_tab_title_trims_and_falls_back() {
+        assert_eq!(normalize_sql_tab_title(3, "  slow-orders  "), "slow-orders");
+        assert_eq!(normalize_sql_tab_title(3, "   "), "Query 3");
+        assert_eq!(normalize_sql_tab_title(7, ""), "Query 7");
+    }
+
+    #[test]
+    fn hydrate_session_from_workspace_handles_empty_and_invalid_active() {
+        let empty = store::WorkspaceSnapshot::default();
+        let hydrated_empty = hydrate_session_from_workspace(&empty);
+        assert_eq!(hydrated_empty.sql_tabs.len(), 1);
+        assert_eq!(hydrated_empty.active_sql_tab_id, 1);
+        assert_eq!(hydrated_empty.next_sql_tab_id, 2);
+
+        let ws = store::WorkspaceSnapshot {
+            sql_tabs: vec![
+                store::PersistedSqlTab {
+                    id: 4,
+                    title: "  revenue ".into(),
+                    sql: "SELECT 1".into(),
+                },
+                store::PersistedSqlTab {
+                    id: 9,
+                    title: "".into(),
+                    sql: "SELECT 2".into(),
+                },
+            ],
+            active_sql_tab_id: 999, // invalid
+            next_sql_tab_id: 2,     // stale
+            open_tabs: vec!["orders".into()],
+            active_table: "orders".into(),
+        };
+        let hydrated = hydrate_session_from_workspace(&ws);
+        assert_eq!(hydrated.sql_tabs.len(), 2);
+        assert_eq!(hydrated.sql_tabs[0].title, "revenue");
+        assert_eq!(hydrated.sql_tabs[1].title, "Query 9");
+        assert_eq!(hydrated.active_sql_tab_id, 4);
+        assert_eq!(hydrated.next_sql_tab_id, 10);
+        assert_eq!(hydrated.open_tabs, vec!["orders"]);
+        assert_eq!(hydrated.active_table, "orders");
     }
 }

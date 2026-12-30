@@ -1,12 +1,14 @@
-# DB Client
+# Latch
 
-A fast, native desktop database client for **PostgreSQL** and **MySQL**, built with **Rust**, **egui**, and **sqlx**.
+*Query fast. Commit safely.*
+
+A fast, native desktop database client for **PostgreSQL**, **MySQL**, and **SQLite**, built with **Rust**, **egui**, and **sqlx**.
 
 No Electron. No background daemons. Passwords stay in your OS keychain, data edits are staged before commit, and destructive SQL requires explicit confirmation.
 
-![Version](https://img.shields.io/badge/version-0.1.0-blue)
+![Version](https://img.shields.io/badge/version-0.1.5-blue)
 ![Rust](https://img.shields.io/badge/rust-2024%20edition-orange)
-![Databases](https://img.shields.io/badge/db-PostgreSQL%20%7C%20MySQL-2563eb)
+![Databases](https://img.shields.io/badge/db-PostgreSQL%20%7C%20MySQL%20%7C%20SQLite-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-green)
 
 ---
@@ -45,9 +47,9 @@ No Electron. No background daemons. Passwords stay in your OS keychain, data edi
 ## Installation
 
 ### Option 1: macOS Release Bundle
-1. Download `DB Client.app` (or the release archive) from the [GitHub Releases](https://github.com/yayanbachtiar/db-client/releases) page.
-2. Move `DB Client.app` into `/Applications`.
-3. Because release builds are ad-hoc signed, if macOS Gatekeeper warns on first launch, right-click the app and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/DB Client.app"`).
+1. Download `Latch.app` (or the release archive) from the [GitHub Releases](https://github.com/yayanbachtiar/db-client/releases) page.
+2. Move `Latch.app` into `/Applications`.
+3. Because release builds are ad-hoc signed, if macOS Gatekeeper warns on first launch, right-click the app and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Latch.app"`).
 
 ### Option 2: Build from Source
 
@@ -71,11 +73,11 @@ cargo run --release
 
 ```bash
 bash scripts/package-macos.sh
-# Output: target/release/DB Client.app
+# Output: target/release/Latch.app
 
 # Install into /Applications
-rm -rf "/Applications/DB Client.app"
-ditto "target/release/DB Client.app" "/Applications/DB Client.app"
+rm -rf "/Applications/Latch.app"
+ditto "target/release/Latch.app" "/Applications/Latch.app"
 ```
 
 The script compiles the release binary, generates `AppIcon.icns`, writes `Info.plist`, and ad-hoc signs the bundle.
@@ -84,7 +86,7 @@ The script compiles the release binary, generates `AppIcon.icns`, writes `Info.p
 
 ## Quick Start
 
-1. Launch **DB Client** — you will land on the **Connections** screen.
+1. Launch **Latch** — you will land on the **Connections** screen.
 2. Either paste a `postgres://` / `mysql://` URL and click **Isi**, or fill in host, port, database, user, password, and environment (`local` / `staging` / `production`).
 3. Click **Tes koneksi** to verify server version and latency, then **Simpan dan hubungkan**.
 4. Browse tables from the left sidebar, double-click cells to stage edits, press **`Cmd+S`** to commit, or press **`Cmd+E`** to open the SQL Editor inside your active connection.

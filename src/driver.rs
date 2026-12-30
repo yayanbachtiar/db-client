@@ -32,6 +32,7 @@ pub enum DbKind {
     #[default]
     Postgres,
     Mysql,
+    Sqlite,
 }
 
 impl DbKind {
@@ -39,6 +40,7 @@ impl DbKind {
         match self {
             Self::Postgres => "PostgreSQL",
             Self::Mysql => "MySQL",
+            Self::Sqlite => "SQLite",
         }
     }
 
@@ -46,6 +48,7 @@ impl DbKind {
         match self {
             Self::Postgres => 5432,
             Self::Mysql => 3306,
+            Self::Sqlite => 0,
         }
     }
 
@@ -53,6 +56,7 @@ impl DbKind {
         match self {
             Self::Postgres => "postgres",
             Self::Mysql => "root",
+            Self::Sqlite => "",
         }
     }
 }
@@ -138,6 +142,10 @@ pub struct TableFilter {
     pub column: String,
     pub operator: String,
     pub value: String,
+    #[serde(default)]
+    pub is_numeric: bool,
+    #[serde(default)]
+    pub data_type: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +153,8 @@ pub struct TablePageRequest {
     pub schema: String,
     pub table: String,
     pub filters: Vec<TableFilter>,
+    #[serde(default)]
+    pub raw_where: Option<String>,
     pub sort_column: Option<String>,
     pub sort_direction: SortDirection,
     pub limit: i64,
@@ -187,7 +197,7 @@ pub fn quote_ident_mysql(identifier: &str) -> String {
 /// Quotes an identifier according to the database engine's syntax.
 pub fn quote_ident_for(kind: DbKind, identifier: &str) -> String {
     match kind {
-        DbKind::Postgres => quote_ident(identifier),
+        DbKind::Postgres | DbKind::Sqlite => quote_ident(identifier),
         DbKind::Mysql => quote_ident_mysql(identifier),
     }
 }

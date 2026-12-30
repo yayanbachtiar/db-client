@@ -1,0 +1,63 @@
+name: Bug Report
+description: Report a bug or unexpected behavior in Latch (db-client)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug! Please include enough detail for us to reproduce the issue.
+        For security vulnerabilities, please follow [SECURITY.md](../../SECURITY.md) instead of opening a public issue.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A clear and concise description of what the bug is.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Steps to reproduce the behavior.
+      placeholder: |
+        1. Connect to...
+        2. Open table...
+        3. Click on...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What you expected to happen and what actually happened.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Latch Version
+      description: e.g. 0.1.4 or commit SHA
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Linux
+        - Windows
+    validations:
+      required: true
+  - type: input
+    id: database
+    attributes:
+      label: Database Engine & Version
+      description: e.g. PostgreSQL 16, MySQL 8.0, SQLite 3.45 (or N/A)
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / Screenshots / Additional Context
+      description: Any relevant error messages, console output, or screenshots.
+      render: text

@@ -43,9 +43,26 @@ pub const SQL_AUTOCOMPLETE_KEYWORDS: &[&str] = &[
     "SET",
     "DELETE FROM",
     "CREATE TABLE",
+    "CREATE INDEX",
     "ALTER TABLE",
+    "DROP TABLE",
+    "TRUNCATE TABLE",
     "SHOW TABLES",
     "DESCRIBE",
+    "START TRANSACTION",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE SAVEPOINT",
+    "EXISTS",
+    "NOT EXISTS",
+    "UNION",
+    "UNION ALL",
+    "CASE WHEN",
+    "COALESCE",
+    "NOW()",
+    "COUNT",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -453,6 +470,37 @@ pub fn suggest(
     items
 }
 
+/// Returns whether the autocomplete popup should automatically open/stay open
+/// for the given typed prefix and computed suggestions.
+///
+/// Suppresses noisy popups when the user has already finished typing a valid
+/// keyword, table name, or column name (exact case-insensitive match).
+pub fn should_auto_suggest(raw_prefix: &str, items: &[CompletionItem]) -> bool {
+    if items.is_empty() {
+        return false;
+    }
+    if raw_prefix.ends_with('.') {
+        return true;
+    }
+    let match_prefix = if let Some((_, after_dot)) = raw_prefix.split_once('.') {
+        after_dot
+    } else {
+        raw_prefix
+    };
+    if match_prefix.chars().count() < 2 {
+        return false;
+    }
+    // If the user has already typed an exact match to any suggested item,
+    // don't keep nagging them with the popup (they can still press Ctrl+Space / Alt+Space).
+    if items
+        .iter()
+        .any(|it| it.insert_text.eq_ignore_ascii_case(match_prefix))
+    {
+        return false;
+    }
+    true
+}
+
 /// Applies the selected completion at `cursor_char`, preserving any `alias.` qualifier.
 /// Returns `(updated_sql, new_cursor_char)`.
 pub fn apply_completion(sql: &str, cursor_char: usize, insert_text: &str) -> (String, usize) {
@@ -659,5 +707,31 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].kind, CompletionKind::Column);
         assert_eq!(items[0].label, "phone_number");
+    }
+
+    #[test]
+    fn auto_suggest_suppresses_exact_valid_matches() {
+        let tables = sample_tables();
+        let cols = sample_columns();
+
+        // Incomplete prefix -> auto suggest ON
+        let sel_part = suggest("sel", 3, &tables, &cols, 8);
+        assert!(should_auto_suggest("sel", &sel_part));
+
+        // Complete valid keyword -> auto suggest OFF
+        let sel_full = suggest("SELECT", 6, &tables, &cols, 8);
+        assert!(!should_auto_suggest("SELECT", &sel_full));
+
+        // Complete valid table name -> auto suggest OFF
+        let tbl_full = suggest("SELECT * FROM users", 19, &tables, &cols, 8);
+        assert!(!should_auto_suggest("users", &tbl_full));
+
+        // After dot `u.` -> always auto suggest ON
+        let after_dot = suggest("SELECT u. FROM users u", 9, &tables, &cols, 8);
+        assert!(should_auto_suggest("u.", &after_dot));
+
+        // Single char prefix -> auto suggest OFF
+        let one_char = suggest("s", 1, &tables, &cols, 8);
+        assert!(!should_auto_suggest("s", &one_char));
     }
 }

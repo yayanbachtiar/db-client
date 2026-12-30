@@ -2,12 +2,12 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="DB Client"
+APP_NAME="Latch"
 VERSION="${1:-$(grep -m1 '^version = ' "$ROOT/Cargo.toml" | sed -E 's/version = "([^"]+)"/\1/')}"
 VERSION="${VERSION#v}"
 ARCH="$(uname -m)"
 APP_DIR="$ROOT/target/release/$APP_NAME.app"
-DMG_NAME="DB-Client-v${VERSION}-macos-${ARCH}.dmg"
+DMG_NAME="Latch-v${VERSION}-macos-${ARCH}.dmg"
 DMG_OUT="$ROOT/target/release/$DMG_NAME"
 TMP_DIR="$(mktemp -d)"
 STAGE_DIR="$TMP_DIR/stage"
@@ -26,10 +26,10 @@ ditto "$APP_DIR" "$STAGE_DIR/$APP_NAME.app"
 ln -s /Applications "$STAGE_DIR/Applications"
 
 cat <<'TXT' > "$STAGE_DIR/INSTALL.txt"
-DB Client — Quick Install (macOS)
-=================================
+Latch — Quick Install (macOS)
+=============================
 
-1. Drag "DB Client.app" into the "Applications" folder.
+1. Drag "Latch.app" into the "Applications" folder.
 2. Open it from Applications or Spotlight.
 
 Note (unnotarized ad-hoc build):
@@ -38,7 +38,7 @@ unidentified developer:
   - Option A: Right-click -> Open -> Open
   - Option B: System Settings -> Privacy & Security -> Open Anyway
   - Option C: In Terminal run:
-      xattr -cr "/Applications/DB Client.app"
+      xattr -cr "/Applications/Latch.app"
 TXT
 
 echo "2/4 Generating clean drag-and-drop background..."

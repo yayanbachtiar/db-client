@@ -2,9 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-APP_NAME="DB Client"
+APP_NAME="Latch"
 BUNDLE_ID="com.yayanbachtiar.db-client"
-VERSION="0.1.4"
+VERSION="$(grep -m1 '^version = ' "$ROOT/Cargo.toml" | sed -E 's/version = "([^"]+)"/\1/')"
+ICON_SVG="$ROOT/assets/brand/latch-glass.svg"
 APP_DIR="$ROOT/target/release/$APP_NAME.app"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -12,54 +13,15 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 echo "1/4 Building release binary..."
 cargo build --release --manifest-path "$ROOT/Cargo.toml"
 
-echo "2/4 Generating Neo-Brutalist AppIcon.icns..."
-python3 - "$TMP_DIR/AppIcon.png" <<'PY'
-import math, struct, sys, zlib
-from pathlib import Path
-
-SIZE = 1024
-OUT = Path(sys.argv[1])
-
-def sdf_rr(px, py, cx, cy, hw, hh, r):
-    dx = abs(px - cx) - (hw - r)
-    dy = abs(py - cy) - (hh - r)
-    return math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0) - r
-
-def blend(dst, src, a):
-    inv = 1.0 - a
-    return (int(dst[0]*inv + src[0]*a), int(dst[1]*inv + src[1]*a), int(dst[2]*inv + src[2]*a), int(min(255, dst[3] + a*(255 - dst[3]))))
-
-def c01(v): return 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
-
-CREAM, YELLOW, MINT, SKY, INK = (255,253,245), (255,225,53), (124,243,176), (147,197,253), (17,17,17)
-rows = bytearray()
-for y in range(SIZE):
-    rows.append(0)
-    for x in range(SIZE):
-        px, py, col = x + 0.5, y + 0.5, (0,0,0,0)
-        d_sh = sdf_rr(px, py, 526, 526, 405, 405, 168)
-        if d_sh < 1.5: col = blend(col, INK, c01(0.5 - d_sh))
-        d_bg = sdf_rr(px, py, 496, 496, 405, 405, 168)
-        if d_bg < 1.5: col = blend(col, CREAM, c01(0.5 - d_bg))
-        bd = abs(d_bg + 18) - 18
-        if bd < 1.5: col = blend(col, INK, c01(0.5 - bd))
-        for cy, fill in ((638, SKY), (500, MINT), (362, YELLOW)):
-            ds = sdf_rr(px, py, 514, cy + 18, 225, 48, 26)
-            if ds < 1.5: col = blend(col, INK, c01(0.5 - ds))
-            df = sdf_rr(px, py, 496, cy, 225, 48, 26)
-            if df < 1.5: col = blend(col, fill, c01(0.5 - df))
-            db = abs(df + 11) - 11
-            if db < 1.5: col = blend(col, INK, c01(0.5 - db))
-            dot = math.hypot(px - 332, py - cy) - 14
-            if dot < 1.5: col = blend(col, INK, c01(0.5 - dot))
-            bar = sdf_rr(px, py, 520, cy, 130, 9, 4.5)
-            if bar < 1.5: col = blend(col, INK, c01(0.5 - bar))
-        rows.extend(col)
-
-def chunk(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
-ihdr = struct.pack(">IIBBBBB", SIZE, SIZE, 8, 6, 0, 0, 0)
-OUT.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows), 6)) + chunk(b"IEND", b""))
-PY
+echo "2/4 Rendering Latch AppIcon.icns from $ICON_SVG..."
+if command -v rsvg-convert >/dev/null 2>&1; then
+  rsvg-convert -w 1024 -h 1024 "$ICON_SVG" -o "$TMP_DIR/AppIcon.png"
+elif command -v magick >/dev/null 2>&1; then
+  magick -background none "$ICON_SVG" -resize 1024x1024 "$TMP_DIR/AppIcon.png"
+else
+  echo "Error: install librsvg (rsvg-convert) or ImageMagick (magick) to render $ICON_SVG" >&2
+  exit 1
+fi
 
 ICONSET="$TMP_DIR/AppIcon.iconset"
 mkdir -p "$ICONSET"

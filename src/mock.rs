@@ -17,10 +17,13 @@ pub enum FilterOp {
     Gte,
     Lte,
     Ilike,
+    In,
+    IsNull,
+    IsNotNull,
 }
 
 impl FilterOp {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Eq,
         Self::Neq,
         Self::Gt,
@@ -28,6 +31,9 @@ impl FilterOp {
         Self::Gte,
         Self::Lte,
         Self::Ilike,
+        Self::In,
+        Self::IsNull,
+        Self::IsNotNull,
     ];
 
     pub fn symbol(self) -> &'static str {
@@ -39,11 +45,18 @@ impl FilterOp {
             Self::Gte => ">=",
             Self::Lte => "<=",
             Self::Ilike => "ILIKE",
+            Self::In => "IN",
+            Self::IsNull => "IS NULL",
+            Self::IsNotNull => "IS NOT NULL",
         }
     }
 
     pub fn quotes_value(self) -> bool {
         matches!(self, Self::Eq | Self::Neq | Self::Ilike)
+    }
+
+    pub fn requires_value(self) -> bool {
+        !matches!(self, Self::IsNull | Self::IsNotNull)
     }
 }
 

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024" role="img" aria-label="Latch — Stacked Glass Rows Icon">
+  <defs>
+    <radialGradient id="navyBg" cx="30%" cy="18%" r="88%">
+      <stop offset="0%" stop-color="#1D4ED8" stop-opacity="0.92"/>
+      <stop offset="45%" stop-color="#0F172A"/>
+      <stop offset="100%" stop-color="#060A14"/>
+    </radialGradient>
+    <linearGradient id="glassBottom" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#1E3A8A" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="glassMid" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#93C5FD" stop-opacity="0.46"/>
+      <stop offset="100%" stop-color="#2563EB" stop-opacity="0.22"/>
+    </linearGradient>
+    <linearGradient id="glassTop" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="55%" stop-color="#E0F2FE" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#60A5FA" stop-opacity="0.34"/>
+    </linearGradient>
+    <linearGradient id="glassRim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88"/>
+      <stop offset="50%" stop-color="#7DD3FC" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.14"/>
+    </linearGradient>
+    <linearGradient id="amberGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FDE68A"/>
+      <stop offset="55%" stop-color="#F59E0B"/>
+      <stop offset="100%" stop-color="#D97706"/>
+    </linearGradient>
+    <radialGradient id="amberHalo" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.62"/>
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="outerShadow" x="-10%" y="-8%" width="120%" height="124%">
+      <feDropShadow dx="0" dy="26" stdDeviation="28" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+    <filter id="plateShadow" x="-20%" y="-25%" width="140%" height="165%">
+      <feDropShadow dx="0" dy="22" stdDeviation="20" flood-color="#020617" flood-opacity="0.42"/>
+    </filter>
+    <clipPath id="squircle">
+      <rect x="96" y="96" width="832" height="832" rx="188"/>
+    </clipPath>
+  </defs>
+
+  <!-- Base macOS Squircle -->
+  <g filter="url(#outerShadow)">
+    <rect x="96" y="96" width="832" height="832" rx="188" fill="url(#navyBg)"/>
+  </g>
+
+  <g clip-path="url(#squircle)">
+    <!-- Soft ambient cobalt orb -->
+    <circle cx="710" cy="720" r="320" fill="#2563EB" fill-opacity="0.18"/>
+    <circle cx="290" cy="240" r="260" fill="#38BDF8" fill-opacity="0.14"/>
+
+    <!-- Bottom Glass Plate -->
+    <g filter="url(#plateShadow)">
+      <path d="M512 496 L782 618 C796 624 796 644 782 650 L512 772 C498 778 486 778 472 772 L242 668 C228 662 228 642 242 636 Z"
+            fill="url(#glassBottom)" stroke="url(#glassRim)" stroke-width="3.5" stroke-opacity="0.55"/>
+    </g>
+
+    <!-- Middle Glass Plate -->
+    <g filter="url(#plateShadow)">
+      <path d="M512 374 L782 496 C796 502 796 522 782 528 L512 650 C498 656 486 656 472 650 L242 546 C228 540 228 520 242 514 Z"
+            fill="url(#glassMid)" stroke="url(#glassRim)" stroke-width="3.5" stroke-opacity="0.72"/>
+    </g>
+
+    <!-- Top Glass Plate -->
+    <g filter="url(#plateShadow)">
+      <path d="M512 246 L782 368 C796 374 796 394 782 400 L512 522 C498 528 486 528 472 522 L242 418 C228 412 228 392 242 386 Z"
+            fill="url(#glassTop)" stroke="url(#glassRim)" stroke-width="4"/>
+      <!-- Subtle etched data lines on top plate -->
+      <line x1="364" y1="398" x2="548" y2="314" stroke="#0F172A" stroke-opacity="0.22" stroke-width="18" stroke-linecap="round"/>
+      <line x1="432" y1="432" x2="646" y2="334" stroke="#0F172A" stroke-opacity="0.14" stroke-width="14" stroke-linecap="round"/>
+    </g>
+
+    <!-- Safety Amber Latch Dot + Halo -->
+    <circle cx="678" cy="382" r="96" fill="url(#amberHalo)"/>
+    <circle cx="678" cy="382" r="46" fill="url(#amberGlow)"/>
+    <circle cx="678" cy="382" r="46" fill="none" stroke="#FEF3C7" stroke-opacity="0.85" stroke-width="4"/>
+    <circle cx="663" cy="367" r="11" fill="#FFFBEB" fill-opacity="0.85"/>
+  </g>
+
+  <!-- Crisp outer glass edge -->
+  <rect x="98" y="98" width="828" height="828" rx="186" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="4"/>
+</svg>

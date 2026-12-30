@@ -72,15 +72,25 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                             .font(font_sans_semibold(font::BODY))
                             .color(p.text),
                     );
-                    ui.label(
-                        RichText::new(format!(
+                    let subtitle = if conn.kind == crate::driver::DbKind::Sqlite {
+                        let base = std::path::Path::new(&conn.database)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&conn.database);
+                        format!("{} · {base}", conn.kind.label())
+                    } else {
+                        format!(
                             "{} · {}:{}",
                             conn.kind.label(),
                             conn.host,
                             conn.port
-                        ))
-                        .font(font_sans_medium(font::SMALL))
-                        .color(p.secondary),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(subtitle)
+                            .font(font_sans_medium(font::SMALL))
+                            .color(p.secondary),
                     );
                     env_badge(ui, conn.environment);
                     if is_read_only {
@@ -103,7 +113,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 } else {
                     fx::pulsing_dot(ui, p.muted, false);
                     ui.label(
-                        RichText::new("DB Client")
+                        RichText::new("Latch")
                             .font(font_sans_semibold(font::BODY))
                             .color(p.text),
                     );
@@ -755,9 +765,28 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     }
                     ui.add_space(8.0);
 
-                    let mut draft = val.clone();
-                    let is_json = serde_json::from_str::<serde_json::Value>(&draft).ok();
-                    if let Some(parsed) = &is_json
+                    let mask_rule = app.effective_mask_rule(&col).cloned();
+                    let is_col_masked = mask_rule.is_some();
+                    let mut draft = if let Some(rule) = &mask_rule {
+                        crate::masking::mask_value(&val, rule.strategy)
+                    } else {
+                        val.clone()
+                    };
+                    if let Some(rule) = &mask_rule {
+                        ui.label(
+                            RichText::new(format!(
+                                "Masked by rule '{}' ({})",
+                                rule.pattern,
+                                rule.strategy.label()
+                            ))
+                            .font(font_sans_medium(10.5))
+                            .color(p.badge_staging_fg),
+                        );
+                    }
+                    let is_json = !is_col_masked
+                        && serde_json::from_str::<serde_json::Value>(&draft).ok().is_some();
+                    if is_json
+                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&draft)
                         && (draft.trim_start().starts_with('{')
                             || draft.trim_start().starts_with('['))
                     {
@@ -766,30 +795,51 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 .font(font_sans_medium(10.5))
                                 .color(p.badge_local_fg),
                         );
-                        draft = serde_json::to_string_pretty(parsed).unwrap_or(draft);
+                        draft = serde_json::to_string_pretty(&parsed).unwrap_or(draft);
                     }
 
                     egui::ScrollArea::vertical()
                         .max_height((ui.available_height() - 56.0).max(120.0))
                         .show(ui, |ui| {
-                            let resp = ui.add(
-                                TextEdit::multiline(&mut draft)
-                                    .font(font_mono(11.5))
-                                    .desired_rows(12)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                app.inspected_cell = Some((pk.clone(), col.clone(), draft.clone()));
+                            if is_col_masked {
+                                ui.add_enabled(
+                                    false,
+                                    TextEdit::multiline(&mut draft)
+                                        .font(font_mono(11.5))
+                                        .desired_rows(12)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            } else {
+                                let resp = ui.add(
+                                    TextEdit::multiline(&mut draft)
+                                        .font(font_mono(11.5))
+                                        .desired_rows(12)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if resp.changed() {
+                                    app.inspected_cell =
+                                        Some((pk.clone(), col.clone(), draft.clone()));
+                                }
                             }
                         });
 
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if secondary_button(ui, t.copy).clicked() {
-                            ctx.copy_text(draft.clone());
-                            app.show_toast(t.value_copied_toast, false);
+                            let to_copy = if is_col_masked && app.mask_exports {
+                                draft.clone()
+                            } else {
+                                val.clone()
+                            };
+                            ctx.copy_text(to_copy);
+                            let suffix = if is_col_masked && app.mask_exports {
+                                t.masked_suffix
+                            } else {
+                                ""
+                            };
+                            app.show_toast(format!("{}{suffix}", t.value_copied_toast), false);
                         }
-                        if can_edit && primary_button(ui, t.apply).clicked() {
+                        if can_edit && !is_col_masked && primary_button(ui, t.apply).clicked() {
                             app.stage_edit(&pk, &col, &draft);
                             app.show_toast(i18n::staged_column_toast(&col), false);
                         }
@@ -1075,7 +1125,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                             });
                                         egui::ComboBox::from_id_salt("filter_op")
                                             .selected_text(app.new_filter_op.symbol())
-                                            .width(56.0)
+                                            .width(84.0)
                                             .show_ui(ui, |ui| {
                                                 for op in FilterOp::ALL {
                                                     ui.selectable_value(
@@ -1085,15 +1135,27 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                     );
                                                 }
                                             });
-                                        let edit_resp = ui.add(
-                                            TextEdit::singleline(&mut app.new_filter_val)
-                                                .hint_text(t.filter_value_hint)
-                                                .desired_width(96.0),
-                                        );
-                                        let enter = edit_resp.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                        let needs_val = app.new_filter_op.requires_value();
+                                        let enter = if needs_val {
+                                            let hint = if app.new_filter_op == FilterOp::In {
+                                                t.filter_in_hint
+                                            } else {
+                                                t.filter_value_hint
+                                            };
+                                            let edit_resp = ui.add(
+                                                TextEdit::singleline(&mut app.new_filter_val)
+                                                    .hint_text(hint)
+                                                    .desired_width(110.0),
+                                            );
+                                            edit_resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                        } else {
+                                            false
+                                        };
+                                        let can_apply = !needs_val
+                                            || !app.new_filter_val.trim().is_empty();
                                         if (ui.small_button(t.apply).clicked() || enter)
-                                            && !app.new_filter_val.trim().is_empty()
+                                            && can_apply
                                         {
                                             let next_id = app.next_filter_id;
                                             app.next_filter_id += 1;
@@ -1101,7 +1163,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                 id: next_id,
                                                 column: app.new_filter_col.clone(),
                                                 operator: app.new_filter_op,
-                                                value: app.new_filter_val.trim().to_string(),
+                                                value: if needs_val {
+                                                    app.new_filter_val.trim().to_string()
+                                                } else {
+                                                    String::new()
+                                                },
                                             };
                                             app.add_filter(chip);
                                             app.new_filter_val.clear();
@@ -1132,11 +1198,106 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                     cols.first().map(|c| c.name.clone()).unwrap_or_default();
                                 app.adding_filter = true;
                             }
+                            if app.show_raw_where {
+                                egui::Frame::NONE
+                                    .fill(p.panel)
+                                    .stroke(Stroke::new(if neo { 2.0 } else { 1.0 }, p.accent))
+                                    .corner_radius(CornerRadius::same(if neo { 2 } else { 6 }))
+                                    .inner_margin(Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new("WHERE")
+                                                    .font(font_mono_medium(11.0))
+                                                    .color(p.accent),
+                                            );
+                                            let edit_resp = ui.add(
+                                                TextEdit::singleline(&mut app.raw_where_draft)
+                                                    .hint_text(t.raw_where_hint)
+                                                    .font(font_mono(11.0))
+                                                    .desired_width(180.0),
+                                            );
+                                            let enter = edit_resp.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if ui.small_button(t.apply).clicked() || enter {
+                                                let expr = app.raw_where_draft.clone();
+                                                app.apply_raw_where(&expr);
+                                            }
+                                            if ui.small_button("×").clicked() {
+                                                app.show_raw_where = false;
+                                            }
+                                        });
+                                    });
+                            } else {
+                                let has_raw = app.current_raw_where().is_some();
+                                let where_btn = egui::Button::new(
+                                    RichText::new(if has_raw { "● WHERE" } else { "WHERE" })
+                                        .font(font_mono_medium(11.0))
+                                        .color(if has_raw { p.accent } else { p.secondary }),
+                                )
+                                .fill(p.panel)
+                                .stroke(Stroke::new(
+                                    bw,
+                                    if has_raw { p.accent } else { p.border },
+                                ))
+                                .corner_radius(CornerRadius::same(if neo { 0 } else { 5 }))
+                                .min_size(Vec2::new(0.0, control_h()));
+                                if ui
+                                    .add(where_btn)
+                                    .on_hover_text(t.raw_where_hint)
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    app.raw_where_draft = app
+                                        .current_raw_where()
+                                        .unwrap_or("")
+                                        .to_string();
+                                    app.show_raw_where = true;
+                                }
+                            }
+                        }
+
+                        if !app.show_raw_where
+                            && let Some(raw_expr) = app.current_raw_where().map(str::to_string)
+                        {
+                            egui::Frame::NONE
+                                .fill(p.panel)
+                                .stroke(Stroke::new(if neo { 1.8 } else { 1.0 }, p.accent))
+                                .corner_radius(CornerRadius::same(if neo { 2 } else { 5 }))
+                                .inner_margin(Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            RichText::new(format!("WHERE {raw_expr}"))
+                                                .font(font_mono(11.0))
+                                                .color(p.accent),
+                                        );
+                                        if ui
+                                            .add(
+                                                egui::Label::new(
+                                                    RichText::new("×")
+                                                        .font(font_sans_medium(12.0))
+                                                        .color(p.muted),
+                                                )
+                                                .sense(Sense::click()),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .clicked()
+                                        {
+                                            app.clear_raw_where();
+                                        }
+                                    });
+                                });
                         }
 
                         let mut remove_id = None;
                         for chip in app.current_filters() {
-                            let label = if chip.operator.quotes_value() {
+                            let label = if !chip.operator.requires_value() {
+                                format!("{} {}", chip.column, chip.operator.symbol())
+                            } else if chip.operator == FilterOp::In {
+                                format!("{} IN ({})", chip.column, chip.value)
+                            } else if chip.operator.quotes_value() {
                                 format!(
                                     "{} {} '{}'",
                                     chip.column,
@@ -1226,18 +1387,31 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 egui::Popup::menu(&export_resp).show(|ui| {
                                     let raw_rows: Vec<Vec<String>> =
                                         visible_rows.iter().map(|(_, r)| r.clone()).collect();
+                                    let export_rows =
+                                        app.mask_rows_for_export(&active_cols, &raw_rows);
+                                    let mask_sfx = if app.exports_masked() {
+                                        t.masked_suffix
+                                    } else {
+                                        ""
+                                    };
                                     if ui.button(t.copy_csv).clicked() {
-                                        ctx.copy_text(fx::format_csv(&active_cols, &raw_rows));
+                                        ctx.copy_text(fx::format_csv(&active_cols, &export_rows));
                                         app.show_toast(
-                                            i18n::copied_csv_toast(raw_rows.len()),
+                                            format!(
+                                                "{}{mask_sfx}",
+                                                i18n::copied_csv_toast(export_rows.len())
+                                            ),
                                             false,
                                         );
                                         ui.close();
                                     }
                                     if ui.button(t.copy_json).clicked() {
-                                        ctx.copy_text(fx::format_json(&active_cols, &raw_rows));
+                                        ctx.copy_text(fx::format_json(&active_cols, &export_rows));
                                         app.show_toast(
-                                            i18n::copied_json_toast(raw_rows.len()),
+                                            format!(
+                                                "{}{mask_sfx}",
+                                                i18n::copied_json_toast(export_rows.len())
+                                            ),
                                             false,
                                         );
                                         ui.close();
@@ -1246,10 +1420,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         ctx.copy_text(fx::format_sql_inserts(
                                             &app.active_table,
                                             &active_cols,
-                                            &raw_rows,
+                                            &export_rows,
                                         ));
                                         app.show_toast(
-                                            i18n::copied_sql_toast(raw_rows.len()),
+                                            format!(
+                                                "{}{mask_sfx}",
+                                                i18n::copied_sql_toast(export_rows.len())
+                                            ),
                                             false,
                                         );
                                         ui.close();
@@ -1257,10 +1434,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                     if ui.button("Copy Markdown").clicked() {
                                         ctx.copy_text(fx::format_markdown(
                                             &active_cols,
-                                            &raw_rows,
+                                            &export_rows,
                                         ));
                                         app.show_toast(
-                                            format!("Copied {} rows as Markdown", raw_rows.len()),
+                                            format!(
+                                                "Copied {} rows as Markdown{mask_sfx}",
+                                                export_rows.len()
+                                            ),
                                             false,
                                         );
                                         ui.close();
@@ -1286,11 +1466,20 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                         && let Some((_, row_vals)) =
                                             visible_rows.iter().find(|(pk, _)| pk == &sel_pk)
                                     {
-                                        ctx.copy_text(fx::format_json(
+                                        let export_one = app.mask_rows_for_export(
                                             &active_cols,
                                             std::slice::from_ref(row_vals),
-                                        ));
-                                        app.show_toast(t.copied_one_row_json, false);
+                                        );
+                                        let mask_sfx = if app.exports_masked() {
+                                            t.masked_suffix
+                                        } else {
+                                            ""
+                                        };
+                                        ctx.copy_text(fx::format_json(&active_cols, &export_one));
+                                        app.show_toast(
+                                            format!("{}{mask_sfx}", t.copied_one_row_json),
+                                            false,
+                                        );
                                     }
                                 }
 
@@ -1635,16 +1824,31 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 } else {
                                     Layout::left_to_right(Align::Center)
                                 };
+                                let mask_tip = app
+                                    .effective_mask_rule(&col.name)
+                                    .map(|r| format!("Masked by '{}' ({})", r.pattern, r.strategy.label()));
+                                let header_label = if mask_tip.is_some() {
+                                    format!("{} •M{}", col.name, arrow)
+                                } else {
+                                    format!("{}{}", col.name, arrow)
+                                };
                                 ui.with_layout(align, |ui| {
                                     ui.add_space(size::PAD_X);
-                                    let resp = ui.add(
+                                    let mut resp = ui.add(
                                         egui::Label::new(
-                                            RichText::new(format!("{}{}", col.name, arrow))
+                                            RichText::new(header_label)
                                                 .font(font_mono_medium(font::MONO))
-                                                .color(p.text),
+                                                .color(if mask_tip.is_some() {
+                                                    p.badge_staging_fg
+                                                } else {
+                                                    p.text
+                                                }),
                                         )
                                         .sense(Sense::click()),
                                     );
+                                    if let Some(tip) = mask_tip {
+                                        resp = resp.on_hover_text(tip);
+                                    }
                                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                         app.toggle_sort(&col.name);
                                     }
@@ -1788,7 +1992,13 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                     (c.a() as f32 * row_alpha) as u8,
                                                 )
                                             };
-                                            let resp = if val == "NULL" {
+                                            let col_mask =
+                                                app.effective_mask_rule(&col.name).map(|r| r.strategy);
+                                            let display_owned = col_mask
+                                                .map(|strat| crate::masking::mask_value(val, strat));
+                                            let shown_val =
+                                                display_owned.as_deref().unwrap_or(val);
+                                            let resp = if shown_val == "NULL" {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new("NULL")
@@ -1799,6 +2009,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                     .sense(Sense::click()),
                                                 )
                                             } else if !is_pending
+                                                && col_mask.is_none()
                                                 && let Some((bg, fg)) = fx::status_pill_colors(val)
                                             {
                                                 let pill_id =
@@ -1811,12 +2022,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                 );
                                                 ui.interact(after_rect, pill_id, Sense::click())
                                             } else {
-                                                let color = if col.data_type == "timestamptz" {
+                                                let color = if col_mask.is_some() {
+                                                    p.secondary
+                                                } else if col.data_type == "timestamptz" {
                                                     p.secondary
                                                 } else {
                                                     p.text
                                                 };
-                                                let text = RichText::new(val)
+                                                let text = RichText::new(shown_val)
                                                     .font(if is_pending {
                                                         font_mono_medium(font::MONO)
                                                     } else {
@@ -1835,26 +2048,45 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                 ));
                                             }
                                             if resp.secondary_clicked() {
-                                                ctx.copy_text(val.to_string());
-                                                let preview = if val.chars().count() > 28 {
+                                                let copy_val =
+                                                    if col_mask.is_some() && app.mask_exports {
+                                                        shown_val
+                                                    } else {
+                                                        val
+                                                    };
+                                                ctx.copy_text(copy_val.to_string());
+                                                let preview = if copy_val.chars().count() > 28 {
                                                     format!(
                                                         "{}…",
-                                                        val.chars().take(28).collect::<String>()
+                                                        copy_val.chars().take(28).collect::<String>()
                                                     )
                                                 } else {
-                                                    val.to_string()
+                                                    copy_val.to_string()
                                                 };
-                                                copied_toast = Some(i18n::copied_value_toast(&preview));
+                                                let sfx = if col_mask.is_some() && app.mask_exports {
+                                                    t.masked_suffix
+                                                } else {
+                                                    ""
+                                                };
+                                                copied_toast = Some(format!(
+                                                    "{}{sfx}",
+                                                    i18n::copied_value_toast(&preview)
+                                                ));
                                             }
                                             if resp.double_clicked()
                                                 && can_edit
                                                 && col_idx != pk_col
                                             {
-                                                app.editing_cell = Some((
-                                                    row_pk.clone(),
-                                                    col.name.clone(),
-                                                    val.to_string(),
-                                                ));
+                                                if col_mask.is_some() {
+                                                    copied_toast =
+                                                        Some(t.toast_masked_edit_blocked.into());
+                                                } else {
+                                                    app.editing_cell = Some((
+                                                        row_pk.clone(),
+                                                        col.name.clone(),
+                                                        val.to_string(),
+                                                    ));
+                                                }
                                             }
                                         }
                                     });

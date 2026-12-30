@@ -5,6 +5,19 @@ All notable changes to **DB Client** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.5] - 2026-12-31
+
+### Added
+- **SQLite driver support** (`src/sqlite.rs`) with `sqlx` SQLite feature enabled.
+- **Privacy Mode / PII Data Masking** (`src/masking.rs`) for client-side display and safe exports (`Partial`, `Redact`, `Hash`, `NULL`).
+- **Dialect-aware SQL script splitter** (`src/sql_script.rs`) supporting strings, quoted identifiers, comments, and PostgreSQL dollar-quoted strings.
+- **Brand assets** (`assets/brand/latch-*.svg`) for the Latch rebrand.
+- **GitHub community standards**: `CODE_OF_CONDUCT.md`, `SECURITY.md`, `SUPPORT.md`, issue templates (`.github/ISSUE_TEMPLATE/`), and `.github/PULL_REQUEST_TEMPLATE.md`.
+
+### Changed
+- Rebranded application bundle, DMG packaging, README, and release workflow from **DB Client** to **Latch**.
+- Updated UI, drivers (`postgres`, `mysql`), query builder, autocomplete, i18n, and persistence store.
+
 ## [0.1.4] - 2026-12-26
 
 ### Added

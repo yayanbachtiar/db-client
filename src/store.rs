@@ -7,12 +7,17 @@ use serde::{Deserialize, Serialize};
 use crate::driver::ConnectionConfig;
 use crate::error::AppError;
 use crate::i18n::Language;
+use crate::masking::{MaskRule, default_mask_rules};
 use crate::theme::{DensityMode, ThemeMode};
 
 const CONNECTIONS_FILE: &str = "connections.json";
 const SETTINGS_FILE: &str = "settings.json";
 
-/// Persisted user preferences (`language`, `theme`, `density`, `vibrancy`).
+fn default_true() -> bool {
+    true
+}
+
+/// Persisted user preferences (`language`, `theme`, `density`, `vibrancy`, privacy masking).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default)]
@@ -23,6 +28,12 @@ pub struct AppSettings {
     pub density: DensityMode,
     #[serde(default)]
     pub vibrancy: bool,
+    #[serde(default = "default_mask_rules")]
+    pub mask_rules: Vec<MaskRule>,
+    #[serde(default)]
+    pub mask_on_production: bool,
+    #[serde(default = "default_true")]
+    pub mask_exports: bool,
 }
 
 impl Default for AppSettings {
@@ -32,6 +43,9 @@ impl Default for AppSettings {
             theme: ThemeMode::NeoBrutal,
             density: DensityMode::Compact,
             vibrancy: false,
+            mask_rules: default_mask_rules(),
+            mask_on_production: false,
+            mask_exports: true,
         }
     }
 }
@@ -98,6 +112,109 @@ pub fn save_connections_to(path: &Path, connections: &[ConnectionConfig]) -> Res
 const HISTORY_FILE: &str = "history.json";
 const SAVED_QUERIES_FILE: &str = "saved_queries.json";
 const PINNED_TABLES_FILE: &str = "pinned_tables.json";
+const WORKSPACES_FILE: &str = "workspaces.json";
+
+/// Maximum SQL draft size persisted per tab (256 KB) to keep `workspaces.json` fast and small.
+pub const MAX_PERSISTED_SQL_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedSqlTab {
+    pub id: u64,
+    pub title: String,
+    #[serde(default)]
+    pub sql: String,
+}
+
+/// Crash-safe per-connection workspace state (never stores result rows or credentials).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceSnapshot {
+    #[serde(default)]
+    pub sql_tabs: Vec<PersistedSqlTab>,
+    #[serde(default)]
+    pub active_sql_tab_id: u64,
+    #[serde(default)]
+    pub next_sql_tab_id: u64,
+    #[serde(default)]
+    pub open_tabs: Vec<String>,
+    #[serde(default)]
+    pub active_table: String,
+}
+
+fn cap_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn write_atomic(path: &Path, contents: &str) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data.json");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    if let Err(e) = fs::write(&tmp_path, contents) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(e.to_string()));
+    }
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(AppError::Io(e.to_string()));
+    }
+    Ok(())
+}
+
+pub fn load_workspaces_from(
+    path: &Path,
+) -> std::collections::HashMap<String, WorkspaceSnapshot> {
+    if !path.exists() {
+        return std::collections::HashMap::new();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return std::collections::HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_workspaces_to(
+    path: &Path,
+    map: &std::collections::HashMap<String, WorkspaceSnapshot>,
+) -> Result<(), AppError> {
+    let sanitized: std::collections::HashMap<String, WorkspaceSnapshot> = map
+        .iter()
+        .map(|(conn_id, ws)| {
+            let mut copy = ws.clone();
+            for tab in &mut copy.sql_tabs {
+                tab.sql = cap_utf8_bytes(&tab.sql, MAX_PERSISTED_SQL_BYTES);
+            }
+            (conn_id.clone(), copy)
+        })
+        .collect();
+    let json = serde_json::to_string_pretty(&sanitized)
+        .map_err(|e| AppError::Io(format!("Failed to serialize workspaces: {e}")))?;
+    write_atomic(path, &json)
+}
+
+pub fn load_workspaces() -> std::collections::HashMap<String, WorkspaceSnapshot> {
+    let Ok(dir) = data_dir() else {
+        return std::collections::HashMap::new();
+    };
+    load_workspaces_from(&dir.join(WORKSPACES_FILE))
+}
+
+pub fn save_workspaces(
+    map: &std::collections::HashMap<String, WorkspaceSnapshot>,
+) -> Result<(), AppError> {
+    let path = data_dir()?.join(WORKSPACES_FILE);
+    save_workspaces_to(&path, map)
+}
 
 pub fn load_pinned_tables() -> std::collections::HashMap<String, std::collections::HashSet<String>> {
     let Ok(dir) = data_dir() else {
@@ -277,13 +394,109 @@ mod tests {
             theme: ThemeMode::Clean,
             density: DensityMode::Comfortable,
             vibrancy: true,
+            mask_rules: vec![MaskRule {
+                pattern: "*custom*".into(),
+                strategy: crate::masking::MaskStrategy::HashPreview,
+                enabled: true,
+            }],
+            mask_on_production: true,
+            mask_exports: false,
         };
         save_settings_to(&path, &custom).expect("save settings");
         assert_eq!(load_settings_from(&path), custom);
 
+        // Legacy JSON without masking fields deserializes cleanly with defaults.
+        fs::write(
+            &path,
+            r#"{"language":"en","theme":"clean","density":"compact","vibrancy":false}"#,
+        )
+        .expect("write legacy");
+        let legacy = load_settings_from(&path);
+        assert_eq!(legacy.theme, ThemeMode::Clean);
+        assert_eq!(legacy.mask_rules, default_mask_rules());
+        assert!(!legacy.mask_on_production);
+        assert!(legacy.mask_exports);
+
         // Corrupt JSON also falls back gracefully.
         fs::write(&path, "{not valid json").expect("write corrupt");
         assert_eq!(load_settings_from(&path), AppSettings::default());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trip_workspaces_and_fallback() {
+        let dir =
+            std::env::temp_dir().join(format!("db-client-ws-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("workspaces.json");
+
+        assert!(load_workspaces_from(&path).is_empty());
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "conn-1".to_string(),
+            WorkspaceSnapshot {
+                sql_tabs: vec![
+                    PersistedSqlTab {
+                        id: 1,
+                        title: "payout-check".into(),
+                        sql: "SELECT * FROM payouts LIMIT 50;".into(),
+                    },
+                    PersistedSqlTab {
+                        id: 2,
+                        title: "Query 2".into(),
+                        sql: "SELECT COUNT(*) FROM users;".into(),
+                    },
+                ],
+                active_sql_tab_id: 2,
+                next_sql_tab_id: 3,
+                open_tabs: vec!["payouts".into(), "users".into()],
+                active_table: "users".into(),
+            },
+        );
+
+        save_workspaces_to(&path, &map).expect("save workspaces");
+        assert_eq!(load_workspaces_from(&path), map);
+
+        // Corrupt JSON falls back gracefully without panicking.
+        fs::write(&path, "{corrupt").expect("write corrupt");
+        assert!(load_workspaces_from(&path).is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_workspaces_caps_oversized_sql_on_utf8_boundary() {
+        let dir =
+            std::env::temp_dir().join(format!("db-client-ws-cap-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("workspaces.json");
+
+        // Multi-byte UTF-8 char (4 bytes each) exceeding MAX_PERSISTED_SQL_BYTES.
+        let oversized = "🚀".repeat(MAX_PERSISTED_SQL_BYTES / 4 + 10);
+        assert!(oversized.len() > MAX_PERSISTED_SQL_BYTES);
+
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "conn-utf8".to_string(),
+            WorkspaceSnapshot {
+                sql_tabs: vec![PersistedSqlTab {
+                    id: 1,
+                    title: "Big".into(),
+                    sql: oversized,
+                }],
+                active_sql_tab_id: 1,
+                next_sql_tab_id: 2,
+                open_tabs: Vec::new(),
+                active_table: String::new(),
+            },
+        );
+
+        save_workspaces_to(&path, &map).expect("save capped workspace");
+        let loaded = load_workspaces_from(&path);
+        let saved_sql = &loaded["conn-utf8"].sql_tabs[0].sql;
+        assert!(saved_sql.len() <= MAX_PERSISTED_SQL_BYTES);
+        assert!(saved_sql.is_char_boundary(saved_sql.len()));
+        assert!(saved_sql.chars().all(|c| c == '🚀'));
 
         let _ = fs::remove_dir_all(&dir);
     }

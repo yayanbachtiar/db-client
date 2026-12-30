@@ -211,12 +211,11 @@ pub fn density_mode() -> DensityMode {
 }
 
 pub fn persist_settings() {
-    let settings = crate::store::AppSettings {
-        language: i18n::lang(),
-        theme: theme_mode(),
-        density: density_mode(),
-        vibrancy: is_vibrancy_enabled(),
-    };
+    let mut settings = crate::store::load_settings();
+    settings.language = i18n::lang();
+    settings.theme = theme_mode();
+    settings.density = density_mode();
+    settings.vibrancy = is_vibrancy_enabled();
     let _ = crate::store::save_settings(&settings);
 }
 

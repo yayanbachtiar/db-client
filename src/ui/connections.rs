@@ -352,6 +352,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             for (kind, label) in [
                                 (DbKind::Postgres, "PostgreSQL"),
                                 (DbKind::Mysql, "MySQL"),
+                                (DbKind::Sqlite, "SQLite"),
                             ] {
                                 let selected = app.conn_form.kind == kind;
                                 let (_, accent, short) = fx::engine_badge_colors(kind);
@@ -441,6 +442,19 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         );
                         ui.add_space(12.0);
 
+                        if app.conn_form.kind == DbKind::Sqlite {
+                            form_label(ui, "Database File Path");
+                            ui.add(
+                                TextEdit::singleline(&mut app.conn_form.database)
+                                    .hint_text("/path/to/database.db or :memory:")
+                                    .font(font_mono(font::MONO))
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(Vec2::new(0.0, control_h() + 4.0))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .margin(Margin::symmetric(size::PAD_X as i8, 0)),
+                            );
+                            ui.add_space(16.0);
+                        } else {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {
                                 form_label(ui, t.host);
@@ -507,6 +521,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             });
                         });
                         ui.add_space(16.0);
+                        }
 
                         form_label(ui, t.environment);
                         ui.add_space(4.0);

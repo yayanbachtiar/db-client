@@ -17,9 +17,11 @@ enum PaletteAction {
     OpenTable(String),
     SwitchScreen(Screen),
     NewSqlTab,
+    RenameSqlTab,
     ConnectSaved(String),
     RefreshActiveTable,
     ToggleTheme,
+    TogglePrivacyMask,
     OpenSettings,
     ToggleInspector,
     ToggleStructureView,
@@ -75,6 +77,12 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         });
         items.push(PaletteItem {
             category: t.cat_action,
+            label: t.pal_rename_sql_tab.into(),
+            hint: "SQL".into(),
+            action: PaletteAction::RenameSqlTab,
+        });
+        items.push(PaletteItem {
+            category: t.cat_action,
             label: t.pal_disconnect.into(),
             hint: t.disconnect.into(),
             action: PaletteAction::Disconnect,
@@ -91,6 +99,16 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
         label: i18n::switch_theme_label(theme_mode().toggle().label()),
         hint: "Theme".into(),
         action: PaletteAction::ToggleTheme,
+    });
+    items.push(PaletteItem {
+        category: t.cat_action,
+        label: if app.privacy_mask_enabled {
+            t.pal_privacy_mask_off.into()
+        } else {
+            t.pal_privacy_mask_on.into()
+        },
+        hint: "Cmd+Shift+M".into(),
+        action: PaletteAction::TogglePrivacyMask,
     });
     items.push(PaletteItem {
         category: t.cat_action,
@@ -417,6 +435,11 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                 app.new_sql_tab();
                 app.set_screen(Screen::SqlEditor);
             }
+            PaletteAction::RenameSqlTab => {
+                let id = app.active_sql_tab().id;
+                app.set_screen(Screen::SqlEditor);
+                app.begin_rename_sql_tab(id);
+            }
             PaletteAction::ConnectSaved(id) => {
                 if let Some(cfg) = app.connections.iter().find(|c| c.id == *id).cloned() {
                     app.request_connect_saved(cfg, ctx.clone());
@@ -432,6 +455,9 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                 let next = theme_mode().toggle();
                 set_theme_mode(ctx, next);
                 app.show_toast(i18n::theme_toast(next.label()), false);
+            }
+            PaletteAction::TogglePrivacyMask => {
+                app.toggle_privacy_mask();
             }
             PaletteAction::OpenSettings => {
                 app.show_settings_modal = true;

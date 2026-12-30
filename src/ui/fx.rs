@@ -60,6 +60,11 @@ pub fn engine_badge_colors(kind: DbKind) -> (Color32, Color32, &'static str) {
             Color32::from_rgb(0x0f, 0x76, 0x6e),
             "MY",
         ),
+        DbKind::Sqlite => (
+            Color32::from_rgb(0xfe, 0xf3, 0xc7),
+            Color32::from_rgb(0x92, 0x40, 0x0e),
+            "SQ",
+        ),
     }
 }
 
@@ -1020,6 +1025,7 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
                         ("Cmd+R", t.sc_refresh),
                         ("Cmd+S", t.sc_commit),
                         ("Cmd+Enter", t.sc_run_sql),
+                        ("Cmd+Shift+M", t.sc_privacy_mask),
                         ("Cmd+/", t.sc_cheatsheet),
                         ("Double-Click", t.sc_edit_cell),
                         ("Right-Click", t.sc_copy_cell),
@@ -1053,8 +1059,8 @@ pub fn show_shortcuts_modal(ctx: &Context, open: &mut bool) {
 
 /// Renders a TablePlus-style Settings dialog (`Cmd+,`) with dedicated Appearance, Density,
 /// macOS Window Vibrancy, and Language layers.
-pub fn show_settings_modal(ctx: &Context, open: &mut bool) {
-    if !*open {
+pub fn show_settings_modal(app: &mut crate::app::DbClientApp, ctx: &Context) {
+    if !app.show_settings_modal {
         return;
     }
     let p = palette();
@@ -1201,6 +1207,147 @@ pub fn show_settings_modal(ctx: &Context, open: &mut bool) {
                         }
                     });
 
+                    ui.add_space(14.0);
+                    ui.separator();
+                    ui.add_space(10.0);
+
+                    // Privacy & PII Data Masking
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("PRIVACY & DATA MASKING")
+                                .font(font_sans_semibold(10.5))
+                                .color(p.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mode_lbl = if app.privacy_mask_enabled {
+                                "ON"
+                            } else {
+                                "OFF"
+                            };
+                            let resp = if app.privacy_mask_enabled {
+                                crate::theme::primary_button(ui, mode_lbl)
+                            } else {
+                                crate::theme::secondary_button_sized(ui, mode_lbl, 46.0, 22.0)
+                            };
+                            if resp
+                                .on_hover_text("Toggle Privacy Mode (Cmd+Shift+M)")
+                                .clicked()
+                            {
+                                app.toggle_privacy_mask();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+
+                    let mut settings_changed = false;
+                    ui.horizontal(|ui| {
+                        if ui
+                            .checkbox(&mut app.mask_on_production, "Auto-mask Production")
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                        ui.add_space(10.0);
+                        if ui
+                            .checkbox(&mut app.mask_exports, "Mask clipboard exports")
+                            .changed()
+                        {
+                            settings_changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let mut remove_idx: Option<usize> = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("mask_rules_scroll")
+                        .max_height(132.0)
+                        .show(ui, |ui| {
+                            for (idx, rule) in app.mask_rules.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut rule.enabled, "").changed() {
+                                        settings_changed = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&rule.pattern)
+                                            .font(crate::theme::font_mono(11.5))
+                                            .color(if rule.enabled { p.text } else { p.muted }),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if crate::theme::link_button(ui, "×").clicked() {
+                                                remove_idx = Some(idx);
+                                            }
+                                            egui::ComboBox::from_id_salt(("mask_strat", idx))
+                                                .selected_text(rule.strategy.label())
+                                                .width(74.0)
+                                                .show_ui(ui, |ui| {
+                                                    for strat in
+                                                        crate::masking::MaskStrategy::ALL
+                                                    {
+                                                        if ui
+                                                            .selectable_value(
+                                                                &mut rule.strategy,
+                                                                strat,
+                                                                strat.label(),
+                                                            )
+                                                            .changed()
+                                                        {
+                                                            settings_changed = true;
+                                                        }
+                                                    }
+                                                });
+                                        },
+                                    );
+                                });
+                            }
+                        });
+                    if let Some(idx) = remove_idx {
+                        app.mask_rules.remove(idx);
+                        settings_changed = true;
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.new_mask_pattern)
+                                .hint_text("*address* or tax_id")
+                                .font(crate::theme::font_mono(11.0))
+                                .desired_width(170.0),
+                        );
+                        egui::ComboBox::from_id_salt("new_mask_strat")
+                            .selected_text(app.new_mask_strategy.label())
+                            .width(74.0)
+                            .show_ui(ui, |ui| {
+                                for strat in crate::masking::MaskStrategy::ALL {
+                                    ui.selectable_value(
+                                        &mut app.new_mask_strategy,
+                                        strat,
+                                        strat.label(),
+                                    );
+                                }
+                            });
+                        if crate::theme::secondary_button_sized(ui, "+ Add", 56.0, 24.0).clicked() {
+                            let pat = app.new_mask_pattern.trim().to_string();
+                            if !pat.is_empty() {
+                                app.mask_rules.push(crate::masking::MaskRule {
+                                    pattern: pat,
+                                    strategy: app.new_mask_strategy,
+                                    enabled: true,
+                                });
+                                app.new_mask_pattern.clear();
+                                settings_changed = true;
+                            }
+                        }
+                        if crate::theme::link_button(ui, "Reset").clicked() {
+                            app.mask_rules = crate::masking::default_mask_rules();
+                            settings_changed = true;
+                        }
+                    });
+                    if settings_changed {
+                        app.persist_mask_settings();
+                    }
+
                     ui.add_space(12.0);
                     ui.label(
                         egui::RichText::new(format!(
@@ -1214,7 +1361,7 @@ pub fn show_settings_modal(ctx: &Context, open: &mut bool) {
         });
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || close {
-        *open = false;
+        app.show_settings_modal = false;
     }
 }
 
@@ -1368,6 +1515,25 @@ pub fn show_unified_titlebar(app: &mut crate::app::DbClientApp, ui: &mut egui::U
                         .font(font_sans_semibold(12.5))
                         .color(p.text),
                 );
+
+                if app.privacy_mask_enabled {
+                    ui.add_space(6.0);
+                    let mask_pill = egui::Button::new(
+                        egui::RichText::new("MASKED")
+                            .font(font_sans_semibold(10.0))
+                            .color(p.badge_staging_fg),
+                    )
+                    .fill(p.badge_staging_bg)
+                    .corner_radius(CornerRadius::same(if neo { 0 } else { 4 }))
+                    .stroke(Stroke::new(stroke::THIN, p.badge_staging_fg));
+                    if ui
+                        .add(mask_pill)
+                        .on_hover_text("Privacy Mode active — click or press Cmd+Shift+M to toggle")
+                        .clicked()
+                    {
+                        app.toggle_privacy_mask();
+                    }
+                }
 
                 // Right-aligned minimal actions (Antigravity-style)
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1656,6 +1822,16 @@ pub fn parse_connection_url(
     raw: &str,
 ) -> Option<(crate::driver::DbKind, String, u16, String, String, String)> {
     let trimmed = raw.trim();
+    if let Some(path) = trimmed.strip_prefix("sqlite://") {
+        return Some((
+            crate::driver::DbKind::Sqlite,
+            String::new(),
+            0,
+            path.to_string(),
+            String::new(),
+            String::new(),
+        ));
+    }
     let (kind, rest) = if let Some(r) = trimmed
         .strip_prefix("postgres://")
         .or_else(|| trimmed.strip_prefix("postgresql://"))
