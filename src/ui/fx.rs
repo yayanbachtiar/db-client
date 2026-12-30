@@ -1869,3 +1869,17 @@ pub fn parse_connection_url(
     }
     Some((kind, host, port, database, username, password))
 }
+
+/// Extracts `sslmode=` or `ssl-mode=` from a connection URL query string, if present.
+pub fn parse_ssl_mode_from_url(raw: &str) -> Option<crate::driver::SslMode> {
+    let (_, query) = raw.trim().split_once('?')?;
+    for pair in query.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        if matches!(k.trim().to_ascii_lowercase().as_str(), "sslmode" | "ssl-mode") {
+            return crate::driver::SslMode::from_url_param(v);
+        }
+    }
+    None
+}

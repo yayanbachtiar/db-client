@@ -178,6 +178,8 @@ pub struct ConnectionForm {
     pub username: String,
     pub password: String,
     pub environment: Environment,
+    pub ssl_mode: crate::driver::SslMode,
+    pub ssl_ca_cert: String,
 }
 
 impl Default for ConnectionForm {
@@ -191,6 +193,8 @@ impl Default for ConnectionForm {
             username: DbKind::Postgres.default_username().into(),
             password: String::new(),
             environment: Environment::Local,
+            ssl_mode: crate::driver::SslMode::Prefer,
+            ssl_ca_cert: String::new(),
         }
     }
 }
@@ -222,6 +226,8 @@ impl ConnectionForm {
                 database: db_path,
                 username: String::new(),
                 environment: self.environment,
+                ssl_mode: crate::driver::SslMode::Disable,
+                ssl_ca_cert: String::new(),
             });
         }
         let port = self
@@ -247,6 +253,8 @@ impl ConnectionForm {
             database: self.database.trim().to_string(),
             username: self.username.trim().to_string(),
             environment: self.environment,
+            ssl_mode: self.ssl_mode,
+            ssl_ca_cert: self.ssl_ca_cert.trim().to_string(),
         };
         crate::postgres::validate_config(&config)?;
         Ok(config)
@@ -1076,6 +1084,8 @@ impl DbClientApp {
             username: conn.username.clone(),
             password: String::new(),
             environment: conn.environment,
+            ssl_mode: conn.ssl_mode,
+            ssl_ca_cert: conn.ssl_ca_cert.clone(),
         };
         self.conn_feedback = Some(ConnFeedback::Info(i18n::editing_conn_feedback(&conn.name)));
     }

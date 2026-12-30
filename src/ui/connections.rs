@@ -1,7 +1,7 @@
 use egui::{Align, Color32, CornerRadius, Layout, Margin, RichText, Sense, Stroke, TextEdit, Vec2};
 
 use crate::app::{ConnFeedback, DbClientApp, Screen};
-use crate::driver::{DbKind, Environment};
+use crate::driver::{DbKind, Environment, SslMode};
 use crate::i18n;
 use crate::theme::{
     border_width, control_h, env_badge, font, font_mono, font_sans_medium, font_sans_semibold,
@@ -335,6 +335,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                     }
                                     app.conn_form.username = user;
                                     app.conn_form.password = pass;
+                                    if let Some(mode) =
+                                        fx::parse_ssl_mode_from_url(&app.conn_url_input)
+                                    {
+                                        app.conn_form.ssl_mode = mode;
+                                    }
                                     app.conn_url_input.clear();
                                     app.show_toast(t.url_parsed_toast, false);
                                 } else {
@@ -520,7 +525,50 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 );
                             });
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                form_label(ui, "SSL Mode");
+                                egui::ComboBox::from_id_salt("conn_ssl_mode")
+                                    .width(160.0)
+                                    .selected_text(app.conn_form.ssl_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in SslMode::ALL {
+                                            ui.selectable_value(
+                                                &mut app.conn_form.ssl_mode,
+                                                mode,
+                                                mode.label(),
+                                            );
+                                        }
+                                    });
+                            });
+                            ui.add_space(12.0);
+                            ui.vertical(|ui| {
+                                ui.add_space(22.0);
+                                ui.label(
+                                    RichText::new(app.conn_form.ssl_mode.hint())
+                                        .font(font_sans_medium(font::SMALL))
+                                        .color(p.muted),
+                                );
+                            });
+                        });
+                        if matches!(
+                            app.conn_form.ssl_mode,
+                            SslMode::VerifyCa | SslMode::VerifyFull
+                        ) {
+                            ui.add_space(10.0);
+                            form_label(ui, "CA Cert Path (optional)");
+                            ui.add(
+                                TextEdit::singleline(&mut app.conn_form.ssl_ca_cert)
+                                    .hint_text("/path/to/ca-cert.pem")
+                                    .font(font_mono(font::MONO))
+                                    .desired_width(f32::INFINITY)
+                                    .min_size(Vec2::new(0.0, control_h() + 2.0))
+                                    .align(egui::Align2::LEFT_CENTER)
+                                    .margin(Margin::symmetric(size::PAD_X as i8, 0)),
+                            );
+                        }
+                        ui.add_space(14.0);
                         }
 
                         form_label(ui, t.environment);

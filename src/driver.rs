@@ -61,6 +61,60 @@ impl DbKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SslMode {
+    Disable,
+    #[default]
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl SslMode {
+    pub const ALL: [Self; 5] = [
+        Self::Disable,
+        Self::Prefer,
+        Self::Require,
+        Self::VerifyCa,
+        Self::VerifyFull,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Disable => "Disable",
+            Self::Prefer => "Prefer",
+            Self::Require => "Require",
+            Self::VerifyCa => "Verify CA",
+            Self::VerifyFull => "Verify Full",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Disable => "No TLS (localhost / private network only)",
+            Self::Prefer => "Use TLS if server supports it, otherwise plain",
+            Self::Require => "Require TLS (skip certificate verification)",
+            Self::VerifyCa => "Require TLS and verify certificate authority",
+            Self::VerifyFull => "Require TLS, verify CA and server hostname",
+        }
+    }
+
+    pub fn from_url_param(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" | "disabled" => Some(Self::Disable),
+            "allow" | "prefer" | "preferred" => Some(Self::Prefer),
+            "require" | "required" => Some(Self::Require),
+            "verify-ca" | "verify_ca" => Some(Self::VerifyCa),
+            "verify-full" | "verify_full" | "verify-identity" | "verify_identity" => {
+                Some(Self::VerifyFull)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Connection metadata persisted in the app data directory.
 /// Passwords live exclusively in the OS keychain and are never stored here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,6 +128,10 @@ pub struct ConnectionConfig {
     pub database: String,
     pub username: String,
     pub environment: Environment,
+    #[serde(default)]
+    pub ssl_mode: SslMode,
+    #[serde(default)]
+    pub ssl_ca_cert: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +296,8 @@ mod tests {
             database: "toko".into(),
             username: "postgres".into(),
             environment: Environment::Local,
+            ssl_mode: SslMode::Prefer,
+            ssl_ca_cert: String::new(),
         };
         let json = serde_json::to_value(&cfg).expect("serialize config");
         assert!(json.get("password").is_none());
@@ -256,5 +316,24 @@ mod tests {
         }"#;
         let cfg: ConnectionConfig = serde_json::from_str(raw).expect("deserialize legacy config");
         assert_eq!(cfg.kind, DbKind::Postgres);
+        assert_eq!(cfg.ssl_mode, SslMode::Prefer);
+        assert!(cfg.ssl_ca_cert.is_empty());
+    }
+
+    #[test]
+    fn ssl_mode_parses_url_variants() {
+        assert_eq!(SslMode::from_url_param("disable"), Some(SslMode::Disable));
+        assert_eq!(SslMode::from_url_param("PREFERRED"), Some(SslMode::Prefer));
+        assert_eq!(SslMode::from_url_param("require"), Some(SslMode::Require));
+        assert_eq!(SslMode::from_url_param("verify-ca"), Some(SslMode::VerifyCa));
+        assert_eq!(
+            SslMode::from_url_param("verify_full"),
+            Some(SslMode::VerifyFull)
+        );
+        assert_eq!(
+            SslMode::from_url_param("verify-identity"),
+            Some(SslMode::VerifyFull)
+        );
+        assert_eq!(SslMode::from_url_param("bogus"), None);
     }
 }

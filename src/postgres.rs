@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::{Column, ConnectOptions, Connection, Executor, PgPool, Row, TypeInfo};
 
 use crate::decode::decode_pg_row;
 use crate::driver::{
     ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, Environment, QueryResult,
-    RowChange, TableInfo, TablePageRequest,
+    RowChange, SslMode, TableInfo, TablePageRequest,
 };
 use crate::error::AppError;
 use crate::query_builder::build_table_page_sql;
@@ -41,13 +41,26 @@ impl PostgresDriver {
     }
 
     pub fn build_options(config: &ConnectionConfig, password: &str) -> PgConnectOptions {
-        PgConnectOptions::new()
+        let ssl_mode = match config.ssl_mode {
+            SslMode::Disable => PgSslMode::Disable,
+            SslMode::Prefer => PgSslMode::Prefer,
+            SslMode::Require => PgSslMode::Require,
+            SslMode::VerifyCa => PgSslMode::VerifyCa,
+            SslMode::VerifyFull => PgSslMode::VerifyFull,
+        };
+        let mut opts = PgConnectOptions::new()
             .host(&config.host)
             .port(config.port)
             .database(&config.database)
             .username(&config.username)
             .password(password)
-            .disable_statement_logging()
+            .ssl_mode(ssl_mode)
+            .disable_statement_logging();
+        let ca = config.ssl_ca_cert.trim();
+        if !ca.is_empty() {
+            opts = opts.ssl_root_cert(ca);
+        }
+        opts
     }
 
     /// Tests connectivity by opening a short-lived connection and querying `server_version`.
@@ -520,6 +533,8 @@ mod tests {
             database: "postgres".into(),
             username: "postgres".into(),
             environment: env,
+            ssl_mode: SslMode::Prefer,
+            ssl_ca_cert: String::new(),
         }
     }
 

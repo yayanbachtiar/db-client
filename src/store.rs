@@ -327,6 +327,8 @@ mod tests {
             database: "toko_db".into(),
             username: "postgres".into(),
             environment: Environment::Local,
+            ssl_mode: crate::driver::SslMode::VerifyFull,
+            ssl_ca_cert: "/etc/ssl/cert.pem".into(),
         }];
 
         save_connections_to(&path, &sample).expect("save");

@@ -3,13 +3,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
+use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions, MySqlSslMode};
 use sqlx::{Column, ConnectOptions, Connection, Executor, MySqlPool, Row, TypeInfo};
 
 use crate::decode::decode_mysql_row;
 use crate::driver::{
     ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment, QueryResult,
-    RowChange, TableInfo, TablePageRequest,
+    RowChange, SslMode, TableInfo, TablePageRequest,
 };
 use crate::error::AppError;
 use crate::postgres::{ConnectionTestResult, validate_config};
@@ -36,13 +36,26 @@ impl MysqlDriver {
     }
 
     pub fn build_options(config: &ConnectionConfig, password: &str) -> MySqlConnectOptions {
-        MySqlConnectOptions::new()
+        let ssl_mode = match config.ssl_mode {
+            SslMode::Disable => MySqlSslMode::Disabled,
+            SslMode::Prefer => MySqlSslMode::Preferred,
+            SslMode::Require => MySqlSslMode::Required,
+            SslMode::VerifyCa => MySqlSslMode::VerifyCa,
+            SslMode::VerifyFull => MySqlSslMode::VerifyIdentity,
+        };
+        let mut opts = MySqlConnectOptions::new()
             .host(&config.host)
             .port(config.port)
             .database(&config.database)
             .username(&config.username)
             .password(password)
-            .disable_statement_logging()
+            .ssl_mode(ssl_mode)
+            .disable_statement_logging();
+        let ca = config.ssl_ca_cert.trim();
+        if !ca.is_empty() {
+            opts = opts.ssl_ca(ca);
+        }
+        opts
     }
 
     /// Tests connectivity by opening a short-lived MySQL connection and querying `VERSION()`.
@@ -486,6 +499,8 @@ mod tests {
             database: "toko".into(),
             username: "root".into(),
             environment: env,
+            ssl_mode: SslMode::Prefer,
+            ssl_ca_cert: String::new(),
         }
     }
 
