@@ -1,6 +1,6 @@
 # Architecture Guide
 
-**DB Client** is a single-binary native desktop app built with `eframe`/`egui` for rendering and `tokio` + `sqlx` for asynchronous PostgreSQL and MySQL I/O.
+**Latch** is a single-binary native desktop app built with `eframe`/`egui` for rendering and `tokio` + `sqlx` for asynchronous PostgreSQL, MySQL, and SQLite I/O.
 
 ## High-Level Data Flow
 
@@ -44,22 +44,22 @@ The app uses a **connection-scoped workspace** model:
 | `src/ui/sql_editor.rs` | Multi-tab SQL editor, syntax highlighter, snippets, saved queries, query history sidebar, results grid. |
 | `src/ui/palette.rs` | Animated `Cmd+K` Command Palette with connection-aware action filtering. |
 | `src/ui/fx.rs` | Micro-animations, toast notifications, destructive SQL guard, confirmation/shortcuts modals, CSV/JSON/SQL formatters, DDL generator. |
-| `scripts/package-macos.sh` | Release build script producing an ad-hoc signed `DB Client.app` with generated `AppIcon.icns`. |
+| `scripts/package-macos.sh` | Release build script producing an ad-hoc signed `Latch.app` with generated `AppIcon.icns`. |
 
 ## Local Persistence
 
-Connection metadata, query history, and bookmarks are stored in the OS app data directory resolved by `directories::ProjectDirs::from("com", "yayanbachtiar", "db-client")`:
+Connection metadata, query history, and bookmarks are stored in the OS app data directory resolved by `directories::ProjectDirs::from("com", "yayanbachtiar", "latch")`:
 
-- **macOS:** `~/Library/Application Support/com.yayanbachtiar.db-client/`
-- **Linux:** `~/.local/share/db-client/`
-- **Windows:** `%APPDATA%\yayanbachtiar\db-client\data\`
+- **macOS:** `~/Library/Application Support/com.yayanbachtiar.latch/`
+- **Linux:** `~/.local/share/latch/`
+- **Windows:** `%APPDATA%\yayanbachtiar\latch\data\`
 
 Files:
 - `connections.json` — connection metadata only (**never** passwords)
 - `history.json` — deduplicated query history (capped at 25 entries)
 - `saved_queries.json` — named SQL bookmarks
 
-Passwords are stored separately in the OS keychain under service name `com.yayanbachtiar.db-client`, keyed by `connection.id`.
+Passwords are stored separately in the OS keychain under service name `com.yayanbachtiar.latch`, keyed by `connection.id`.
 
 ## Safety Guarantees
 

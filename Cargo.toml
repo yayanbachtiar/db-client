@@ -1,16 +1,16 @@
 [package]
-name = "db-client"
+name = "latch"
 version = "0.1.5"
 edition = "2024"
 description = "Fast, native PostgreSQL desktop client built with Rust and egui"
 authors = ["yayanbachtiar"]
 
 [lib]
-name = "db_client"
+name = "latch"
 path = "src/lib.rs"
 
 [[bin]]
-name = "db-client"
+name = "latch"
 path = "src/main.rs"
 
 [dependencies]

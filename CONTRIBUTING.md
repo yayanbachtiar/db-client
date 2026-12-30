@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for contributing to **DB Client**!
+Thank you for contributing to **Latch**!
 
 ## Development Setup
 
@@ -14,8 +14,8 @@ Thank you for contributing to **DB Client**!
    ```
 3. Clone and run tests:
    ```bash
-   git clone https://github.com/yayanbachtiar/db-client.git
-   cd db-client
+   git clone https://github.com/yayanbachtiar/latch.git
+   cd latch
    cargo test
    ```
 
@@ -37,7 +37,7 @@ See [docs/architecture.md](docs/architecture.md) for a module-by-module overview
 bash scripts/package-macos.sh
 ```
 
-This produces `target/release/DB Client.app` with an ad-hoc code signature.
+This produces `target/release/Latch.app` with an ad-hoc code signature.
 
 ## Pull Requests
 

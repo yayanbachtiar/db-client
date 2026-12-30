@@ -83,7 +83,7 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), AppError> {
 
 /// Returns the app data directory path for storing connection metadata.
 pub fn data_dir() -> Result<PathBuf, AppError> {
-    let dirs = ProjectDirs::from("com", "yayanbachtiar", "db-client")
+    let dirs = ProjectDirs::from("com", "yayanbachtiar", "latch")
         .ok_or_else(|| AppError::Io("Could not determine app data directory".into()))?;
     Ok(dirs.data_dir().to_path_buf())
 }
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn round_trip_connections_without_password() {
-        let dir = std::env::temp_dir().join(format!("db-client-store-test-{}", uuid::Uuid::new_v4()));
+        let dir = std::env::temp_dir().join(format!("latch-store-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("connections.json");
 
         let sample = vec![ConnectionConfig {
@@ -341,7 +341,7 @@ mod tests {
 
     #[test]
     fn missing_file_returns_empty_list() {
-        let path = std::env::temp_dir().join(format!("db-client-missing-{}.json", uuid::Uuid::new_v4()));
+        let path = std::env::temp_dir().join(format!("latch-missing-{}.json", uuid::Uuid::new_v4()));
         let loaded = load_connections_from(&path).expect("load missing");
         assert!(loaded.is_empty());
     }
@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn round_trip_query_history() {
         let dir =
-            std::env::temp_dir().join(format!("db-client-history-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("latch-history-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("history.json");
         let sample = vec![
             "SELECT * FROM orders LIMIT 100".to_string(),
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn round_trip_saved_queries() {
         let dir =
-            std::env::temp_dir().join(format!("db-client-saved-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("latch-saved-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("saved_queries.json");
         let sample = vec![
             ("Top Orders".to_string(), "SELECT * FROM orders LIMIT 10;".to_string()),
@@ -383,7 +383,7 @@ mod tests {
     #[test]
     fn round_trip_settings_and_fallback() {
         let dir =
-            std::env::temp_dir().join(format!("db-client-settings-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("latch-settings-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("settings.json");
 
         // Missing file falls back to defaults (en / neo / compact).
@@ -427,7 +427,7 @@ mod tests {
     #[test]
     fn round_trip_workspaces_and_fallback() {
         let dir =
-            std::env::temp_dir().join(format!("db-client-ws-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("latch-ws-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("workspaces.json");
 
         assert!(load_workspaces_from(&path).is_empty());
@@ -468,7 +468,7 @@ mod tests {
     #[test]
     fn save_workspaces_caps_oversized_sql_on_utf8_boundary() {
         let dir =
-            std::env::temp_dir().join(format!("db-client-ws-cap-test-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("latch-ws-cap-test-{}", uuid::Uuid::new_v4()));
         let path = dir.join("workspaces.json");
 
         // Multi-byte UTF-8 char (4 bytes each) exceeding MAX_PERSISTED_SQL_BYTES.

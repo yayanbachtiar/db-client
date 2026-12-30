@@ -47,7 +47,7 @@ No Electron. No background daemons. Passwords stay in your OS keychain, data edi
 ## Installation
 
 ### Option 1: macOS Release Bundle
-1. Download `Latch.app` (or the release archive) from the [GitHub Releases](https://github.com/yayanbachtiar/db-client/releases) page.
+1. Download `Latch.app` (or the release archive) from the [GitHub Releases](https://github.com/yayanbachtiar/latch/releases) page.
 2. Move `Latch.app` into `/Applications`.
 3. Because release builds are ad-hoc signed, if macOS Gatekeeper warns on first launch, right-click the app and choose **Open** (or run `xattr -dr com.apple.quarantine "/Applications/Latch.app"`).
 
@@ -59,8 +59,8 @@ No Electron. No background daemons. Passwords stay in your OS keychain, data edi
 - On Linux: standard GUI/TLS development packages (`libxkbcommon-dev`, `libwayland-dev`, `libssl-dev`, `pkg-config`)
 
 ```bash
-git clone https://github.com/yayanbachtiar/db-client.git
-cd db-client
+git clone https://github.com/yayanbachtiar/latch.git
+cd latch
 
 # Run unit tests
 cargo test

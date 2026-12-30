@@ -1,5 +1,5 @@
 name: Feature Request
-description: Suggest a new feature or enhancement for Latch (db-client)
+description: Suggest a new feature or enhancement for Latch
 labels: ["enhancement"]
 body:
   - type: markdown

@@ -14,13 +14,13 @@ Please **do not** report security vulnerabilities through public GitHub issues.
 
 Instead, report them privately using GitHub Security Advisories:
 
-https://github.com/yayanbachtiar/db-client/security/advisories/new
+https://github.com/yayanbachtiar/latch/security/advisories/new
 
 When reporting, please include:
 
 - A description of the vulnerability and its potential impact
 - Steps to reproduce or a proof of concept
-- Your OS, Latch (`db-client`) version, and database engine/version (if applicable)
+- Your OS, Latch version, and database engine/version (if applicable)
 
 You should receive an acknowledgment as soon as possible, and we will coordinate
 with you on a fix and disclosure timeline.

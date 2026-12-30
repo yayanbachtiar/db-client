@@ -4,7 +4,7 @@ use keyring_core::Entry;
 
 use crate::error::AppError;
 
-const SERVICE_NAME: &str = "com.yayanbachtiar.db-client";
+const SERVICE_NAME: &str = "com.yayanbachtiar.latch";
 
 static INIT: Once = Once::new();
 

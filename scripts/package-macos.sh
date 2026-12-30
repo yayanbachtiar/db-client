@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Latch"
-BUNDLE_ID="com.yayanbachtiar.db-client"
+BUNDLE_ID="com.yayanbachtiar.latch"
 VERSION="$(grep -m1 '^version = ' "$ROOT/Cargo.toml" | sed -E 's/version = "([^"]+)"/\1/')"
 ICON_SVG="$ROOT/assets/brand/latch-glass.svg"
 APP_DIR="$ROOT/target/release/$APP_NAME.app"
@@ -35,8 +35,8 @@ echo "3/4 Assembling $APP_DIR..."
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 iconutil -c icns "$ICONSET" -o "$APP_DIR/Contents/Resources/AppIcon.icns"
-cp "$ROOT/target/release/db-client" "$APP_DIR/Contents/MacOS/db-client"
-chmod +x "$APP_DIR/Contents/MacOS/db-client"
+cp "$ROOT/target/release/latch" "$APP_DIR/Contents/MacOS/latch"
+chmod +x "$APP_DIR/Contents/MacOS/latch"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
 
 cat <<PLIST > "$APP_DIR/Contents/Info.plist"
@@ -47,7 +47,7 @@ cat <<PLIST > "$APP_DIR/Contents/Info.plist"
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
     <key>CFBundleExecutable</key>
-    <string>db-client</string>
+    <string>latch</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundleIdentifier</key>

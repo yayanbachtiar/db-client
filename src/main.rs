@@ -1,4 +1,4 @@
-use db_client::app::DbClientApp;
+use latch::app::DbClientApp;
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
