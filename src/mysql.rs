@@ -8,8 +8,9 @@ use sqlx::{Column, ConnectOptions, Connection, Executor, MySqlPool, Row, TypeInf
 
 use crate::decode::decode_mysql_row;
 use crate::driver::{
-    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment, QueryResult,
-    RowChange, SslMode, TableInfo, TablePageRequest,
+    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment,
+    ForeignKeyInfo, IndexInfo, ProcessInfo, QueryResult, RowChange, SslMode, TableInfo, TableKind,
+    TablePageRequest, TableStructure,
 };
 use crate::error::AppError;
 use crate::postgres::{ConnectionTestResult, validate_config};
@@ -89,17 +90,81 @@ impl MysqlDriver {
         })
     }
 
-    /// Fetches table column metadata including MySQL column type and primary key membership.
+    /// Fetches table column metadata including MySQL type, nullability, default, comment, and enum values.
     pub async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, AppError> {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
+        let rows: Vec<(String, String, String, String, Option<String>, Option<String>)> =
+            sqlx::query_as(
+                r#"
+                SELECT
+                    COLUMN_NAME,
+                    COLUMN_TYPE,
+                    COLUMN_KEY,
+                    IS_NULLABLE,
+                    COLUMN_DEFAULT,
+                    NULLIF(COLUMN_COMMENT, '')
+                FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = ?
+                  AND TABLE_NAME = ?
+                ORDER BY ORDINAL_POSITION ASC
+                "#,
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(name, data_type, col_key, is_nullable, default_value, comment)| {
+                let is_numeric = is_numeric_mysql_type(&data_type);
+                let enum_values = parse_mysql_enum_values(&data_type);
+                ColumnInfo {
+                    name,
+                    data_type,
+                    is_primary_key: col_key == "PRI",
+                    is_numeric,
+                    is_nullable: is_nullable.eq_ignore_ascii_case("YES"),
+                    default_value,
+                    pk_position: None,
+                    comment,
+                    enum_values,
+                }
+            })
+            .collect())
+    }
+
+    /// Introspects full MySQL table metadata: columns (with composite PK order), indexes, FKs, and `SHOW CREATE TABLE`.
+    pub async fn describe_table(&self, schema: &str, table: &str) -> Result<TableStructure, AppError> {
+        let mut columns = self.list_columns(schema, table).await?;
+
+        let table_type: Option<String> = sqlx::query_scalar(
             r#"
-            SELECT
-                COLUMN_NAME,
-                COLUMN_TYPE,
-                COLUMN_KEY
-            FROM information_schema.COLUMNS
+            SELECT TABLE_TYPE
+            FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+            LIMIT 1
+            "#,
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        let kind = match table_type.as_deref() {
+            Some("VIEW") => TableKind::View,
+            _ => TableKind::Table,
+        };
+
+        // Populate exact composite primary key column order.
+        let pk_order_rows: Vec<(String, i64)> = sqlx::query_as(
+            r#"
+            SELECT COLUMN_NAME, ORDINAL_POSITION
+            FROM information_schema.KEY_COLUMN_USAGE
             WHERE TABLE_SCHEMA = ?
               AND TABLE_NAME = ?
+              AND CONSTRAINT_NAME = 'PRIMARY'
             ORDER BY ORDINAL_POSITION ASC
             "#,
         )
@@ -107,20 +172,191 @@ impl MysqlDriver {
         .bind(table)
         .fetch_all(&self.pool)
         .await
+        .unwrap_or_default();
+        for (pk_col, ord) in pk_order_rows {
+            if let Some(col) = columns.iter_mut().find(|c| c.name == pk_col) {
+                col.is_primary_key = true;
+                col.pk_position = u16::try_from(ord).ok();
+            }
+        }
+
+        // Indexes via SHOW INDEX.
+        let q_schema = crate::driver::quote_ident_mysql(schema);
+        let q_table = crate::driver::quote_ident_mysql(table);
+        let show_idx_sql = format!("SHOW INDEX FROM {q_schema}.{q_table}");
+        let idx_rows = sqlx::query(sqlx::AssertSqlSafe(show_idx_sql.as_str()))
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut idx_map: std::collections::BTreeMap<String, (bool, bool, String, Vec<(i64, String)>)> =
+            std::collections::BTreeMap::new();
+        for r in idx_rows {
+            let key_name: String = r.try_get("Key_name").unwrap_or_default();
+            if key_name.is_empty() {
+                continue;
+            }
+            let non_unique: i64 = r.try_get("Non_unique").unwrap_or(1);
+            let seq: i64 = r.try_get("Seq_in_index").unwrap_or(0);
+            let col_name: String = r.try_get("Column_name").unwrap_or_default();
+            let index_type: String = r.try_get("Index_type").unwrap_or_else(|_| "BTREE".into());
+            let entry = idx_map
+                .entry(key_name.clone())
+                .or_insert_with(|| (non_unique == 0, key_name == "PRIMARY", index_type, Vec::new()));
+            if !col_name.is_empty() {
+                entry.3.push((seq, col_name));
+            }
+        }
+        let mut indexes: Vec<IndexInfo> = idx_map
+            .into_iter()
+            .map(|(name, (is_unique, is_primary, method, mut cols))| {
+                cols.sort_by_key(|(seq, _)| *seq);
+                IndexInfo {
+                    name,
+                    columns: cols.into_iter().map(|(_, c)| c).collect(),
+                    is_unique,
+                    is_primary,
+                    method,
+                    definition: String::new(),
+                }
+            })
+            .collect();
+        indexes.sort_by(|a, b| b.is_primary.cmp(&a.is_primary).then(a.name.cmp(&b.name)));
+
+        // Foreign keys via information_schema.
+        let fk_rows: Vec<(String, String, String, String, String, String, String)> =
+            sqlx::query_as(
+                r#"
+                SELECT
+                    kcu.CONSTRAINT_NAME,
+                    kcu.COLUMN_NAME,
+                    kcu.REFERENCED_TABLE_SCHEMA,
+                    kcu.REFERENCED_TABLE_NAME,
+                    kcu.REFERENCED_COLUMN_NAME,
+                    COALESCE(rc.UPDATE_RULE, 'NO ACTION'),
+                    COALESCE(rc.DELETE_RULE, 'NO ACTION')
+                FROM information_schema.KEY_COLUMN_USAGE kcu
+                LEFT JOIN information_schema.REFERENTIAL_CONSTRAINTS rc
+                  ON rc.CONSTRAINT_SCHEMA = kcu.TABLE_SCHEMA
+                 AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME
+                 AND rc.TABLE_NAME = kcu.TABLE_NAME
+                WHERE kcu.TABLE_SCHEMA = ?
+                  AND kcu.TABLE_NAME = ?
+                  AND kcu.REFERENCED_TABLE_NAME IS NOT NULL
+                ORDER BY kcu.CONSTRAINT_NAME ASC, kcu.ORDINAL_POSITION ASC
+                "#,
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+        let mut fk_map: std::collections::BTreeMap<String, ForeignKeyInfo> =
+            std::collections::BTreeMap::new();
+        for (name, col, ref_schema, ref_table, ref_col, on_update, on_delete) in fk_rows {
+            let entry = fk_map.entry(name.clone()).or_insert_with(|| ForeignKeyInfo {
+                name,
+                columns: Vec::new(),
+                ref_schema,
+                ref_table,
+                ref_columns: Vec::new(),
+                on_update,
+                on_delete,
+            });
+            entry.columns.push(col);
+            entry.ref_columns.push(ref_col);
+        }
+        let foreign_keys: Vec<ForeignKeyInfo> = fk_map.into_values().collect();
+
+        // Exact server DDL via SHOW CREATE TABLE (gracefully skipped if denied).
+        let show_create_sql = format!("SHOW CREATE TABLE {q_schema}.{q_table}");
+        let raw_ddl = sqlx::query(sqlx::AssertSqlSafe(show_create_sql.as_str()))
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|row| row.try_get::<String, _>(1).ok());
+
+        Ok(TableStructure {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            kind,
+            columns,
+            indexes,
+            foreign_keys,
+            checks: Vec::new(),
+            raw_ddl,
+        })
+    }
+
+    /// Lists active MySQL sessions from `information_schema.PROCESSLIST`.
+    pub async fn list_processes(&self) -> Result<Vec<ProcessInfo>, AppError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                ID,
+                COALESCE(USER, '') AS usr,
+                COALESCE(DB, '') AS db,
+                COALESCE(HOST, '') AS host,
+                COALESCE(COMMAND, '') AS cmd,
+                COALESCE(TIME, 0) AS time_s,
+                COALESCE(INFO, '') AS info
+            FROM information_schema.PROCESSLIST
+            WHERE ID <> CONNECTION_ID()
+            ORDER BY (COMMAND <> 'Sleep') DESC, TIME DESC
+            LIMIT 200
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
         .map_err(|e| AppError::Database(e.to_string()))?;
 
         Ok(rows
             .into_iter()
-            .map(|(name, data_type, col_key)| {
-                let is_numeric = is_numeric_mysql_type(&data_type);
-                ColumnInfo {
-                    name,
-                    data_type,
-                    is_primary_key: col_key == "PRI",
-                    is_numeric,
+            .map(|r| {
+                let id: u64 = r.try_get("ID").unwrap_or(0);
+                let user: String = r.try_get("usr").unwrap_or_default();
+                let database: String = r.try_get("db").unwrap_or_default();
+                let client_addr: String = r.try_get("host").unwrap_or_default();
+                let state: String = r.try_get("cmd").unwrap_or_default();
+                let time_s: i64 = r.try_get("time_s").unwrap_or(0);
+                let query: String = r.try_get("info").unwrap_or_default();
+                ProcessInfo {
+                    id: id as i64,
+                    user,
+                    database,
+                    client_addr,
+                    state,
+                    duration_ms: time_s.max(0) * 1000,
+                    query,
                 }
             })
             .collect())
+    }
+
+    /// Cancels the currently running query on a MySQL session (`KILL QUERY <id>`).
+    pub async fn cancel_process(&self, id: i64) -> Result<bool, AppError> {
+        if id <= 0 {
+            return Err(AppError::Validation(format!("Invalid MySQL process ID: {id}")));
+        }
+        let sql = format!("KILL QUERY {id}");
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(true)
+    }
+
+    /// Terminates a MySQL connection (`KILL <id>`).
+    pub async fn terminate_process(&self, id: i64) -> Result<bool, AppError> {
+        if id <= 0 {
+            return Err(AppError::Validation(format!("Invalid MySQL process ID: {id}")));
+        }
+        let sql = format!("KILL {id}");
+        sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(true)
     }
 
     /// Fetches a single page of rows with server-side filtering, sorting, and pagination.
@@ -308,6 +544,7 @@ impl DbDriver for MysqlDriver {
                                             data_type,
                                             is_primary_key: false,
                                             is_numeric,
+                                            ..Default::default()
                                         }
                                     })
                                     .collect()
@@ -379,24 +616,28 @@ impl DbDriver for MysqlDriver {
                     data_type: "int".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "statement".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "status".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "affected_rows".into(),
                     data_type: "bigint".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
             ];
             let row_count = summary_rows.len();
@@ -485,6 +726,50 @@ impl DbDriver for MysqlDriver {
     }
 }
 
+/// Parses MySQL `enum('a','b','it''s')` or `set(...)` literal values into a vector.
+pub fn parse_mysql_enum_values(column_type: &str) -> Vec<String> {
+    let trimmed = column_type.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let inner = if let Some(rest) = lower.strip_prefix("enum(") {
+        let start = trimmed.len() - rest.len();
+        trimmed[start..].strip_suffix(')')
+    } else if let Some(rest) = lower.strip_prefix("set(") {
+        let start = trimmed.len() - rest.len();
+        trimmed[start..].strip_suffix(')')
+    } else {
+        None
+    };
+    let Some(inner) = inner else {
+        return Vec::new();
+    };
+
+    let mut values = Vec::new();
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            let mut val = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        val.push(escaped);
+                    }
+                } else if c == '\'' {
+                    if chars.peek() == Some(&'\'') {
+                        chars.next();
+                        val.push('\'');
+                    } else {
+                        break;
+                    }
+                } else {
+                    val.push(c);
+                }
+            }
+            values.push(val);
+        }
+    }
+    values
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,5 +811,15 @@ mod tests {
         assert!(is_numeric_mysql_type("bigint"));
         assert!(!is_numeric_mysql_type("varchar(255)"));
         assert!(!is_numeric_mysql_type("datetime"));
+    }
+
+    #[test]
+    fn parses_mysql_enum_values_with_escaped_quotes() {
+        assert_eq!(
+            parse_mysql_enum_values("enum('pending','paid','it''s refunded','a\\'b')"),
+            vec!["pending", "paid", "it's refunded", "a'b"]
+        );
+        assert!(parse_mysql_enum_values("varchar(255)").is_empty());
+        assert_eq!(parse_mysql_enum_values("SET('read','write')"), vec!["read", "write"]);
     }
 }

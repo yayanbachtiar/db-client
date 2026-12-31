@@ -8,8 +8,9 @@ use sqlx::{Column, ConnectOptions, Connection, Executor, PgPool, Row, TypeInfo};
 
 use crate::decode::decode_pg_row;
 use crate::driver::{
-    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, Environment, QueryResult,
-    RowChange, SslMode, TableInfo, TablePageRequest,
+    ApplyChangesResult, CheckConstraintInfo, ColumnInfo, ConnectionConfig, DbDriver, Environment,
+    ForeignKeyInfo, IndexInfo, ProcessInfo, QueryResult, RowChange, SslMode, TableInfo, TableKind,
+    TablePageRequest, TableStructure,
 };
 use crate::error::AppError;
 use crate::query_builder::build_table_page_sql;
@@ -94,23 +95,40 @@ impl PostgresDriver {
         })
     }
 
-    /// Fetches table column metadata including PostgreSQL type name and primary key membership.
+    /// Fetches table column metadata including PostgreSQL type, nullability, default, PK order, comments, and enum values.
     pub async fn list_columns(&self, schema: &str, table: &str) -> Result<Vec<ColumnInfo>, AppError> {
-        let rows: Vec<(String, String, bool)> = sqlx::query_as(
+        let rows: Vec<(
+            String,
+            String,
+            bool,
+            Option<i32>,
+            bool,
+            Option<String>,
+            Option<String>,
+            Vec<String>,
+        )> = sqlx::query_as(
             r#"
             SELECT
                 a.attname AS col_name,
                 pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type,
-                EXISTS (
-                    SELECT 1
-                    FROM pg_constraint con
-                    WHERE con.conrelid = c.oid
-                      AND con.contype = 'p'
-                      AND a.attnum = ANY(con.conkey)
-                ) AS is_primary_key
-            FROM pg_attribute a
-            JOIN pg_class c ON c.oid = a.attrelid
-            JOIN pg_namespace n ON n.oid = c.relnamespace
+                (pk.conkey IS NOT NULL) AS is_primary_key,
+                array_position(pk.conkey, a.attnum) AS pk_position,
+                (NOT a.attnotnull) AS is_nullable,
+                pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_value,
+                pg_catalog.col_description(c.oid, a.attnum) AS comment,
+                ARRAY(
+                    SELECT e.enumlabel::text
+                    FROM pg_catalog.pg_enum e
+                    WHERE e.enumtypid = a.atttypid
+                    ORDER BY e.enumsortorder ASC
+                ) AS enum_values
+            FROM pg_catalog.pg_attribute a
+            JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            LEFT JOIN pg_catalog.pg_attrdef ad
+              ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
+            LEFT JOIN pg_catalog.pg_constraint pk
+              ON pk.conrelid = c.oid AND pk.contype = 'p' AND a.attnum = ANY(pk.conkey)
             WHERE n.nspname = $1
               AND c.relname = $2
               AND a.attnum > 0
@@ -126,16 +144,261 @@ impl PostgresDriver {
 
         Ok(rows
             .into_iter()
-            .map(|(name, data_type, is_primary_key)| {
-                let is_numeric = is_numeric_pg_type(&data_type);
-                ColumnInfo {
+            .map(
+                |(
                     name,
                     data_type,
                     is_primary_key,
-                    is_numeric,
-                }
-            })
+                    pk_position,
+                    is_nullable,
+                    default_value,
+                    comment,
+                    enum_values,
+                )| {
+                    let is_numeric = is_numeric_pg_type(&data_type);
+                    ColumnInfo {
+                        name,
+                        data_type,
+                        is_primary_key,
+                        is_numeric,
+                        is_nullable,
+                        default_value,
+                        pk_position: pk_position.and_then(|p| u16::try_from(p).ok()),
+                        comment,
+                        enum_values,
+                    }
+                },
+            )
             .collect())
+    }
+
+    /// Introspects full table metadata: columns, indexes, foreign keys, and check constraints.
+    pub async fn describe_table(&self, schema: &str, table: &str) -> Result<TableStructure, AppError> {
+        let columns = self.list_columns(schema, table).await?;
+
+        let relkind: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT c.relkind::text
+            FROM pg_catalog.pg_class c
+            JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1 AND c.relname = $2
+            LIMIT 1
+            "#,
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+
+        let kind = match relkind.as_deref() {
+            Some("v") => TableKind::View,
+            Some("m") => TableKind::MaterializedView,
+            Some("p") => TableKind::PartitionedTable,
+            _ => TableKind::Table,
+        };
+
+        let index_rows: Vec<(String, bool, bool, String, Vec<String>, String)> = sqlx::query_as(
+            r#"
+            SELECT
+                i.relname AS index_name,
+                ix.indisunique AS is_unique,
+                ix.indisprimary AS is_primary,
+                am.amname AS method,
+                ARRAY(
+                    SELECT a.attname::text
+                    FROM unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord)
+                    LEFT JOIN pg_catalog.pg_attribute a
+                      ON a.attrelid = t.oid AND a.attnum = k.attnum
+                    WHERE k.ord <= ix.indnkeyatts
+                    ORDER BY k.ord
+                ) AS columns,
+                pg_catalog.pg_get_indexdef(ix.indexrelid) AS definition
+            FROM pg_catalog.pg_index ix
+            JOIN pg_catalog.pg_class t ON t.oid = ix.indrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+            JOIN pg_catalog.pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_catalog.pg_am am ON am.oid = i.relam
+            WHERE n.nspname = $1 AND t.relname = $2
+            ORDER BY ix.indisprimary DESC, i.relname ASC
+            "#,
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let indexes = index_rows
+            .into_iter()
+            .map(|(name, is_unique, is_primary, method, columns, definition)| IndexInfo {
+                name,
+                columns,
+                is_unique,
+                is_primary,
+                method,
+                definition,
+            })
+            .collect();
+
+        let fk_rows: Vec<(String, Vec<String>, String, String, Vec<String>, String, String)> =
+            sqlx::query_as(
+                r#"
+                SELECT
+                    con.conname AS name,
+                    ARRAY(
+                        SELECT a.attname::text
+                        FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_catalog.pg_attribute a
+                          ON a.attrelid = con.conrelid AND a.attnum = k.attnum
+                        ORDER BY k.ord
+                    ) AS columns,
+                    rn.nspname AS ref_schema,
+                    rt.relname AS ref_table,
+                    ARRAY(
+                        SELECT ra.attname::text
+                        FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord)
+                        JOIN pg_catalog.pg_attribute ra
+                          ON ra.attrelid = con.confrelid AND ra.attnum = k.attnum
+                        ORDER BY k.ord
+                    ) AS ref_columns,
+                    con.confupdtype::text AS on_update,
+                    con.confdeltype::text AS on_delete
+                FROM pg_catalog.pg_constraint con
+                JOIN pg_catalog.pg_class t ON t.oid = con.conrelid
+                JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+                JOIN pg_catalog.pg_class rt ON rt.oid = con.confrelid
+                JOIN pg_catalog.pg_namespace rn ON rn.oid = rt.relnamespace
+                WHERE con.contype = 'f'
+                  AND n.nspname = $1
+                  AND t.relname = $2
+                ORDER BY con.conname ASC
+                "#,
+            )
+            .bind(schema)
+            .bind(table)
+            .fetch_all(&self.pool)
+            .await
+            .unwrap_or_default();
+
+        let foreign_keys = fk_rows
+            .into_iter()
+            .map(
+                |(name, columns, ref_schema, ref_table, ref_columns, on_update, on_delete)| {
+                    ForeignKeyInfo {
+                        name,
+                        columns,
+                        ref_schema,
+                        ref_table,
+                        ref_columns,
+                        on_update: pg_fk_action_label(&on_update).to_string(),
+                        on_delete: pg_fk_action_label(&on_delete).to_string(),
+                    }
+                },
+            )
+            .collect();
+
+        let check_rows: Vec<(String, String)> = sqlx::query_as(
+            r#"
+            SELECT
+                con.conname AS name,
+                pg_catalog.pg_get_constraintdef(con.oid) AS expression
+            FROM pg_catalog.pg_constraint con
+            JOIN pg_catalog.pg_class t ON t.oid = con.conrelid
+            JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace
+            WHERE con.contype = 'c'
+              AND n.nspname = $1
+              AND t.relname = $2
+            ORDER BY con.conname ASC
+            "#,
+        )
+        .bind(schema)
+        .bind(table)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+
+        let checks = check_rows
+            .into_iter()
+            .map(|(name, expression)| CheckConstraintInfo { name, expression })
+            .collect();
+
+        Ok(TableStructure {
+            schema: schema.to_string(),
+            table: table.to_string(),
+            kind,
+            columns,
+            indexes,
+            foreign_keys,
+            checks,
+            raw_ddl: None,
+        })
+    }
+
+    /// Lists active PostgreSQL backend sessions from `pg_stat_activity`.
+    pub async fn list_processes(&self) -> Result<Vec<ProcessInfo>, AppError> {
+        let rows: Vec<(i32, String, String, String, String, i64, String)> = sqlx::query_as(
+            r#"
+            SELECT
+                pid,
+                COALESCE(usename, '') AS usename,
+                COALESCE(datname, '') AS datname,
+                COALESCE(client_addr::text, '') AS client_addr,
+                COALESCE(state, 'unknown') AS state,
+                COALESCE(
+                    (EXTRACT(EPOCH FROM (now() - COALESCE(query_start, backend_start))) * 1000)::bigint,
+                    0
+                ) AS duration_ms,
+                COALESCE(query, '') AS query
+            FROM pg_stat_activity
+            WHERE pid <> pg_backend_pid()
+            ORDER BY (state = 'active') DESC, duration_ms DESC
+            LIMIT 200
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::Database(e.to_string()))?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(pid, user, database, client_addr, state, duration_ms, query)| ProcessInfo {
+                    id: pid as i64,
+                    user,
+                    database,
+                    client_addr,
+                    state,
+                    duration_ms: duration_ms.max(0),
+                    query,
+                },
+            )
+            .collect())
+    }
+
+    /// Cancels the currently running query on a PostgreSQL backend PID (`pg_cancel_backend`).
+    pub async fn cancel_process(&self, pid: i64) -> Result<bool, AppError> {
+        let pid32 = i32::try_from(pid)
+            .map_err(|_| AppError::Validation(format!("Invalid PostgreSQL PID: {pid}")))?;
+        let cancelled: bool = sqlx::query_scalar("SELECT pg_cancel_backend($1)")
+            .bind(pid32)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(cancelled)
+    }
+
+    /// Terminates a PostgreSQL backend session (`pg_terminate_backend`).
+    pub async fn terminate_process(&self, pid: i64) -> Result<bool, AppError> {
+        let pid32 = i32::try_from(pid)
+            .map_err(|_| AppError::Validation(format!("Invalid PostgreSQL PID: {pid}")))?;
+        let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(pid32)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::Database(e.to_string()))?;
+        Ok(terminated)
     }
 
     /// Fetches a single page of rows with server-side filtering, sorting, and pagination.
@@ -342,6 +605,7 @@ impl DbDriver for PostgresDriver {
                                             data_type,
                                             is_primary_key: false,
                                             is_numeric,
+                                            ..Default::default()
                                         }
                                     })
                                     .collect()
@@ -413,24 +677,28 @@ impl DbDriver for PostgresDriver {
                     data_type: "int".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "statement".into(),
                     data_type: "text".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "status".into(),
                     data_type: "text".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "affected_rows".into(),
                     data_type: "bigint".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
             ];
             let row_count = summary_rows.len();
@@ -516,6 +784,17 @@ impl DbDriver for PostgresDriver {
             affected_rows: total_affected,
             statements: previews,
         })
+    }
+}
+
+fn pg_fk_action_label(code: &str) -> &'static str {
+    match code {
+        "a" => "NO ACTION",
+        "r" => "RESTRICT",
+        "c" => "CASCADE",
+        "n" => "SET NULL",
+        "d" => "SET DEFAULT",
+        _ => "NO ACTION",
     }
 }
 

@@ -25,6 +25,8 @@ enum PaletteAction {
     OpenSettings,
     ToggleInspector,
     ToggleStructureView,
+    ShowProcessList,
+    GlobalDataSearch,
     ToggleShortcuts,
     Disconnect,
 }
@@ -128,6 +130,18 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
             label: t.pal_toggle_structure.into(),
             hint: "Schema".into(),
             action: PaletteAction::ToggleStructureView,
+        });
+        items.push(PaletteItem {
+            category: t.cat_action,
+            label: "Show Process List / Active Sessions".into(),
+            hint: "Kill / Monitor".into(),
+            action: PaletteAction::ShowProcessList,
+        });
+        items.push(PaletteItem {
+            category: t.cat_action,
+            label: "Global Cross-Table Data Search".into(),
+            hint: shortcut_label("Shift+F"),
+            action: PaletteAction::GlobalDataSearch,
         });
     }
     items.push(PaletteItem {
@@ -472,6 +486,12 @@ pub fn show(app: &mut DbClientApp, ctx: &Context) {
                     crate::app::GridViewMode::Data => crate::app::GridViewMode::Structure,
                     crate::app::GridViewMode::Structure => crate::app::GridViewMode::Data,
                 };
+            }
+            PaletteAction::ShowProcessList => {
+                app.open_process_list(ctx);
+            }
+            PaletteAction::GlobalDataSearch => {
+                app.show_global_search_modal = true;
             }
             PaletteAction::ToggleShortcuts => {
                 app.show_shortcuts_modal = !app.show_shortcuts_modal;

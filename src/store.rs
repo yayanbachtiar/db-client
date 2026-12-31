@@ -113,6 +113,28 @@ const HISTORY_FILE: &str = "history.json";
 const SAVED_QUERIES_FILE: &str = "saved_queries.json";
 const PINNED_TABLES_FILE: &str = "pinned_tables.json";
 const WORKSPACES_FILE: &str = "workspaces.json";
+const SAVED_VIEWS_FILE: &str = "saved_views.json";
+
+/// Named table view preset persisting raw WHERE, sort order, hidden columns, and page size.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableViewPreset {
+    pub id: String,
+    pub name: String,
+    pub connection_id: String,
+    #[serde(default)]
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub raw_where: Option<String>,
+    #[serde(default)]
+    pub sort_column: Option<String>,
+    #[serde(default)]
+    pub sort_desc: bool,
+    #[serde(default)]
+    pub hidden_columns: Vec<String>,
+    #[serde(default)]
+    pub page_size: usize,
+}
 
 /// Maximum SQL draft size persisted per tab (256 KB) to keep `workspaces.json` fast and small.
 pub const MAX_PERSISTED_SQL_BYTES: usize = 256 * 1024;
@@ -234,12 +256,9 @@ pub fn save_pinned_tables(
     map: &std::collections::HashMap<String, std::collections::HashSet<String>>,
 ) -> Result<(), AppError> {
     let path = data_dir()?.join(PINNED_TABLES_FILE);
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
-    }
     let json = serde_json::to_string_pretty(map)
         .map_err(|e| AppError::Io(format!("Failed to serialize pinned tables: {e}")))?;
-    fs::write(path, json).map_err(|e| AppError::Io(e.to_string()))
+    write_atomic(&path, &json)
 }
 
 pub fn load_connections() -> Result<Vec<ConnectionConfig>, AppError> {
@@ -263,12 +282,9 @@ pub fn load_history_from(path: &Path) -> Result<Vec<String>, AppError> {
 }
 
 pub fn save_history_to(path: &Path, items: &[String]) -> Result<(), AppError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
-    }
     let json = serde_json::to_string_pretty(items)
         .map_err(|e| AppError::Io(format!("Failed to serialize history: {e}")))?;
-    fs::write(path, json).map_err(|e| AppError::Io(e.to_string()))
+    write_atomic(path, &json)
 }
 
 pub fn load_history() -> Result<Vec<String>, AppError> {
@@ -290,12 +306,9 @@ pub fn load_saved_queries_from(path: &Path) -> Result<Vec<(String, String)>, App
 }
 
 pub fn save_saved_queries_to(path: &Path, items: &[(String, String)]) -> Result<(), AppError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| AppError::Io(e.to_string()))?;
-    }
     let json = serde_json::to_string_pretty(items)
         .map_err(|e| AppError::Io(format!("Failed to serialize bookmarks: {e}")))?;
-    fs::write(path, json).map_err(|e| AppError::Io(e.to_string()))
+    write_atomic(path, &json)
 }
 
 pub fn load_saved_queries() -> Result<Vec<(String, String)>, AppError> {
@@ -306,6 +319,34 @@ pub fn load_saved_queries() -> Result<Vec<(String, String)>, AppError> {
 pub fn save_saved_queries(items: &[(String, String)]) -> Result<(), AppError> {
     let path = data_dir()?.join(SAVED_QUERIES_FILE);
     save_saved_queries_to(&path, items)
+}
+
+pub fn load_saved_views_from(path: &Path) -> Vec<TableViewPreset> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_saved_views_to(path: &Path, items: &[TableViewPreset]) -> Result<(), AppError> {
+    let json = serde_json::to_string_pretty(items)
+        .map_err(|e| AppError::Io(format!("Failed to serialize saved views: {e}")))?;
+    write_atomic(path, &json)
+}
+
+pub fn load_saved_views() -> Vec<TableViewPreset> {
+    let Ok(dir) = data_dir() else {
+        return Vec::new();
+    };
+    load_saved_views_from(&dir.join(SAVED_VIEWS_FILE))
+}
+
+pub fn save_saved_views(items: &[TableViewPreset]) -> Result<(), AppError> {
+    let path = data_dir()?.join(SAVED_VIEWS_FILE);
+    save_saved_views_to(&path, items)
 }
 
 #[cfg(test)]
@@ -500,6 +541,30 @@ mod tests {
         assert!(saved_sql.is_char_boundary(saved_sql.len()));
         assert!(saved_sql.chars().all(|c| c == '🚀'));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn round_trip_saved_views_and_corrupt_fallback() {
+        let dir = std::env::temp_dir().join(format!("latch-views-test-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("saved_views.json");
+        let sample = vec![TableViewPreset {
+            id: "v1".into(),
+            name: "Paid Orders".into(),
+            connection_id: "c1".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            raw_where: Some("status = 'paid'".into()),
+            sort_column: Some("created_at".into()),
+            sort_desc: true,
+            hidden_columns: vec!["metadata".into()],
+            page_size: 50,
+        }];
+        save_saved_views_to(&path, &sample).expect("save views");
+        assert_eq!(load_saved_views_from(&path), sample);
+
+        fs::write(&path, "{broken").expect("write broken");
+        assert!(load_saved_views_from(&path).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -224,6 +224,20 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
         } else {
             app.show_toast(t.toast_sql_empty, true);
         }
+    } else if ctx.input_mut(|i| {
+        i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::ALT,
+            egui::Key::ArrowLeft,
+        ))
+    }) {
+        app.navigate_result_history(true);
+    } else if ctx.input_mut(|i| {
+        i.consume_shortcut(&egui::KeyboardShortcut::new(
+            egui::Modifiers::ALT,
+            egui::Key::ArrowRight,
+        ))
+    }) {
+        app.navigate_result_history(false);
     }
 
     let conn_opt = app.active_connection().cloned();
@@ -295,6 +309,14 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
+                    if is_running {
+                        if secondary_button(ui, "Cancel")
+                            .on_hover_text("Cancel running query")
+                            .clicked()
+                        {
+                            app.cancel_sql_tab(app.active_sql_tab().id);
+                        }
+                    }
                     let label = if is_running {
                         t.running_ellipsis.to_string()
                     } else {
@@ -350,6 +372,17 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     if secondary_button(ui, t.duplicate_tab).clicked() {
                         app.duplicate_active_sql_tab();
                     }
+                    let dock_lbl = if app.sql_results_dock_right {
+                        "Results: Right"
+                    } else {
+                        "Results: Bottom"
+                    };
+                    if secondary_button(ui, dock_lbl)
+                        .on_hover_text("Toggle docking SQL results panel on the right or bottom")
+                        .clicked()
+                    {
+                        app.sql_results_dock_right = !app.sql_results_dock_right;
+                    }
                     if secondary_button(ui, t.clear_editor).clicked() {
                         app.active_sql_tab_mut().sql.clear();
                         app.mark_workspace_dirty();
@@ -360,6 +393,191 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                 });
             });
         });
+
+    // Left sidebar: collapsible Schema Explorer (lazy column loading + quick-insert)
+    if app.show_sidebar && app.is_live_connection {
+        let db_kind = conn_opt
+            .as_ref()
+            .map(|c| c.kind)
+            .unwrap_or(crate::driver::DbKind::Postgres);
+        let mut insert_ident: Option<String> = None;
+        let mut replace_sql: Option<String> = None;
+        let mut open_in_grid: Option<String> = None;
+        let mut load_cols_for: Vec<crate::autocomplete::TableRef> = Vec::new();
+
+        egui::Panel::left("sql_schema_sidebar")
+            .exact_size(224.0)
+            .resizable(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .stroke(Stroke::new(bw, p.border))
+                    .inner_margin(Margin::symmetric(10, 10)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Schema")
+                            .font(font_sans_semibold(font::BODY))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{}", app.tables.len()))
+                                .font(font_mono(10.5))
+                                .color(p.muted),
+                        );
+                    });
+                });
+                ui.add_space(6.0);
+                ui.add(
+                    TextEdit::singleline(&mut app.table_search)
+                        .hint_text("Search tables...")
+                        .font(font_mono(font::SMALL))
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(8.0);
+
+                let q = app.table_search.trim().to_ascii_lowercase();
+                let filtered_tables: Vec<crate::driver::TableInfo> = app
+                    .tables
+                    .iter()
+                    .filter(|tbl| {
+                        q.is_empty()
+                            || tbl.name.to_ascii_lowercase().contains(&q)
+                            || tbl.schema.to_ascii_lowercase().contains(&q)
+                    })
+                    .cloned()
+                    .collect();
+
+                egui::ScrollArea::vertical()
+                    .id_salt("sql_schema_explorer_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if filtered_tables.is_empty() {
+                            ui.label(
+                                RichText::new("No matching tables.")
+                                    .font(font_sans_medium(font::SMALL))
+                                    .color(p.muted),
+                            );
+                        } else {
+                            for tbl in &filtered_tables {
+                                let header_id =
+                                    egui::Id::unique(("sql_schema_tbl", &tbl.schema, &tbl.name));
+                                let label_txt = if tbl.schema.is_empty() || tbl.schema == "main" {
+                                    tbl.name.clone()
+                                } else {
+                                    format!("{}.{}", tbl.schema, tbl.name)
+                                };
+                                let state = egui::collapsing_header::CollapsingState::load_with_default_open(
+                                    ui.ctx(),
+                                    header_id,
+                                    false,
+                                );
+                                let is_open = state.is_open();
+                                if is_open {
+                                    load_cols_for.push(crate::autocomplete::TableRef {
+                                        schema: Some(tbl.schema.clone()),
+                                        name: tbl.name.clone(),
+                                        alias: None,
+                                    });
+                                }
+                                let header_res = state.show_header(ui, |ui| {
+                                    let resp = link_button(ui, &label_txt)
+                                        .on_hover_text("Click to insert identifier · Right-click for actions");
+                                    if resp.clicked() {
+                                        insert_ident = Some(crate::driver::quote_ident_for(
+                                            db_kind,
+                                            &tbl.name,
+                                        ));
+                                    }
+                                    resp.context_menu(|ui| {
+                                        if ui.button("Insert Name").clicked() {
+                                            insert_ident = Some(crate::driver::quote_ident_for(
+                                                db_kind,
+                                                &tbl.name,
+                                            ));
+                                            ui.close();
+                                        }
+                                        if ui.button("SELECT * LIMIT 50").clicked() {
+                                            let q_tbl = crate::driver::quote_ident_for(
+                                                db_kind,
+                                                &tbl.name,
+                                            );
+                                            replace_sql =
+                                                Some(format!("SELECT * FROM {q_tbl} LIMIT 50;"));
+                                            ui.close();
+                                        }
+                                        if ui.button("Open in Data Grid").clicked() {
+                                            open_in_grid = Some(tbl.name.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                });
+                                header_res.body(|ui| {
+                                    if let Some(cols) = app.table_columns_cache.get(&tbl.name) {
+                                        for col in cols {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if link_button(ui, &col.name)
+                                                    .on_hover_text(&col.data_type)
+                                                    .clicked()
+                                                {
+                                                    insert_ident = Some(
+                                                        crate::driver::quote_ident_for(
+                                                            db_kind,
+                                                            &col.name,
+                                                        ),
+                                                    );
+                                                }
+                                                if col.is_primary_key {
+                                                    fx::draw_value_pill(
+                                                        ui,
+                                                        "PK",
+                                                        p.badge_staging_bg,
+                                                        p.badge_staging_fg,
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(&col.data_type)
+                                                        .font(font_mono(9.5))
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                        }
+                                    } else {
+                                        ui.label(
+                                            RichText::new("Loading columns…")
+                                                .font(font_sans_medium(10.5))
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+
+        if !load_cols_for.is_empty() {
+            app.ensure_columns_loaded(&load_cols_for, &ctx);
+        }
+        if let Some(ident) = insert_ident {
+            let tab = app.active_sql_tab_mut();
+            if !tab.sql.is_empty() && !tab.sql.ends_with(char::is_whitespace) {
+                tab.sql.push(' ');
+            }
+            tab.sql.push_str(&ident);
+            app.mark_workspace_dirty();
+        }
+        if let Some(sql) = replace_sql {
+            app.active_sql_tab_mut().sql = sql;
+            app.mark_workspace_dirty();
+        }
+        if let Some(tbl_name) = open_in_grid {
+            app.select_table(&tbl_name);
+            app.set_screen(Screen::DataGrid);
+        }
+    }
 
     // Right sidebar: Query history
     egui::Panel::right("sql_history")
@@ -821,9 +1039,10 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 .font(font_sans_semibold(11.0))
                                 .color(p.secondary),
                         );
-                        let is_mysql = conn_opt
+                        let db_kind = conn_opt
                             .as_ref()
-                            .is_some_and(|c| c.kind == crate::driver::DbKind::Mysql);
+                            .map(|c| c.kind)
+                            .unwrap_or(crate::driver::DbKind::Postgres);
                         let tbl = if app.active_table.is_empty() {
                             "users"
                         } else {
@@ -834,18 +1053,26 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                             ("COUNT", format!("SELECT COUNT(*) AS total FROM {tbl};")),
                             (
                                 "TABLES",
-                                if is_mysql {
-                                    "SHOW TABLES;".to_string()
-                                } else {
-                                    "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public';".to_string()
+                                match db_kind {
+                                    crate::driver::DbKind::Mysql => "SHOW TABLES;".to_string(),
+                                    crate::driver::DbKind::Sqlite => {
+                                        "SELECT name, type FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name;".to_string()
+                                    }
+                                    crate::driver::DbKind::Postgres => {
+                                        "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = 'public';".to_string()
+                                    }
                                 },
                             ),
                             (
                                 "VERSION",
-                                if is_mysql {
-                                    "SELECT VERSION();".to_string()
-                                } else {
-                                    "SELECT version();".to_string()
+                                match db_kind {
+                                    crate::driver::DbKind::Mysql => "SELECT VERSION();".to_string(),
+                                    crate::driver::DbKind::Sqlite => {
+                                        "SELECT sqlite_version();".to_string()
+                                    }
+                                    crate::driver::DbKind::Postgres => {
+                                        "SELECT version();".to_string()
+                                    }
                                 },
                             ),
                         ];
@@ -856,7 +1083,139 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 app.show_toast(i18n::snippet_inserted_toast(lbl), false);
                             }
                         }
+
+                        // Pre-run SQL lint diagnostics badge (pure local check, zero DB round trips)
+                        let is_prod_lint = conn_opt
+                            .as_ref()
+                            .is_some_and(|c| c.environment.is_read_only());
+                        let diags = crate::sql_lint::lint_sql(&app.active_sql_tab().sql, is_prod_lint);
+                        let err_c = diags
+                            .iter()
+                            .filter(|d| d.severity == crate::sql_lint::LintSeverity::Error)
+                            .count();
+                        let warn_c = diags
+                            .iter()
+                            .filter(|d| d.severity == crate::sql_lint::LintSeverity::Warn)
+                            .count();
+                        let info_c = diags
+                            .iter()
+                            .filter(|d| d.severity == crate::sql_lint::LintSeverity::Info)
+                            .count();
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let find_open_id = egui::Id::unique(("sql_find_open", active_id));
+                            let find_open = ui
+                                .ctx()
+                                .memory(|m| m.data.get_temp::<bool>(find_open_id).unwrap_or(false));
+                            let cmd_f = ui.ctx().input_mut(|i| {
+                                i.consume_shortcut(&egui::KeyboardShortcut::new(
+                                    egui::Modifiers::COMMAND,
+                                    egui::Key::F,
+                                ))
+                            });
+                            if cmd_f || link_button(ui, if find_open { "Find ×" } else { "Find" }).clicked() {
+                                ui.ctx().memory_mut(|m| m.data.insert_temp(find_open_id, !find_open || cmd_f));
+                            }
+                            if !diags.is_empty() {
+                                let tooltip = diags
+                                    .iter()
+                                    .take(8)
+                                    .map(|d| format!("L{}: {}", d.line, d.message))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let (badge_txt, badge_bg, badge_fg) = if err_c > 0 {
+                                    (
+                                        format!("{err_c} err · {warn_c} warn"),
+                                        Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 26),
+                                        Color32::from_rgb(0x99, 0x1b, 0x1b),
+                                    )
+                                } else if warn_c > 0 {
+                                    (
+                                        format!("{warn_c} warn"),
+                                        p.badge_staging_bg,
+                                        p.badge_staging_fg,
+                                    )
+                                } else {
+                                    (
+                                        format!("{info_c} hint"),
+                                        p.panel,
+                                        p.muted,
+                                    )
+                                };
+                                let resp = ui
+                                    .add(
+                                        egui::Label::new(
+                                            RichText::new(badge_txt)
+                                                .font(font_mono(10.5))
+                                                .color(badge_fg),
+                                        )
+                                        .sense(Sense::hover()),
+                                    )
+                                    .on_hover_text(tooltip);
+                                let bg_r = resp.rect.expand2(Vec2::new(5.0, 2.0));
+                                ui.painter().rect_stroke(
+                                    bg_r,
+                                    CornerRadius::same(4),
+                                    Stroke::new(stroke::THIN, badge_bg),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                        });
                     });
+
+                    // Inline Cmd+F Find & Replace bar
+                    let find_open_id = egui::Id::unique(("sql_find_open", active_id));
+                    let find_q_id = egui::Id::unique(("sql_find_q", active_id));
+                    let find_r_id = egui::Id::unique(("sql_find_r", active_id));
+                    let find_open = ui
+                        .ctx()
+                        .memory(|m| m.data.get_temp::<bool>(find_open_id).unwrap_or(false));
+                    if find_open {
+                        let mut fq = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<String>(find_q_id).unwrap_or_default());
+                        let mut fr = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<String>(find_r_id).unwrap_or_default());
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.add(
+                                TextEdit::singleline(&mut fq)
+                                    .hint_text("Find...")
+                                    .font(font_mono(font::SMALL))
+                                    .desired_width(160.0),
+                            );
+                            ui.add(
+                                TextEdit::singleline(&mut fr)
+                                    .hint_text("Replace with...")
+                                    .font(font_mono(font::SMALL))
+                                    .desired_width(160.0),
+                            );
+                            let matches = if fq.is_empty() {
+                                0
+                            } else {
+                                app.active_sql_tab().sql.matches(fq.as_str()).count()
+                            };
+                            ui.label(
+                                RichText::new(format!("{matches} match(es)"))
+                                    .font(font_mono(10.5))
+                                    .color(p.muted),
+                            );
+                            if matches > 0 && secondary_button(ui, "Replace All").clicked() {
+                                let new_sql = app.active_sql_tab().sql.replace(fq.as_str(), fr.as_str());
+                                app.active_sql_tab_mut().sql = new_sql;
+                                app.mark_workspace_dirty();
+                                app.show_toast(format!("Replaced {matches} occurrence(s)"), false);
+                            }
+                            if link_button(ui, "Close").clicked() {
+                                ui.ctx().memory_mut(|m| m.data.insert_temp(find_open_id, false));
+                            }
+                        });
+                        ui.ctx().memory_mut(|m| {
+                            m.data.insert_temp(find_q_id, fq);
+                            m.data.insert_temp(find_r_id, fr);
+                        });
+                    }
                 });
 
             // Editor box + VSCode/TablePlus-style floating autocomplete dropdown
@@ -1320,17 +1679,72 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
             ctx.memory_mut(|m| m.data.insert_temp(ac_state_id, ac_state));
 
-            let (row_count, exec_ms, payload_bytes, running, error_msg, is_live, cols, all_rows) = {
+            let (
+                row_count,
+                exec_ms,
+                payload_bytes,
+                running,
+                error_msg,
+                is_live,
+                cols,
+                all_rows,
+                history_len,
+                history_idx,
+                pinned_labels,
+                active_res_tab,
+            ) = {
                 let tab = app.active_sql_tab();
+                let pinned_labels: Vec<String> = tab
+                    .pinned_results
+                    .iter()
+                    .map(|(lbl, _)| lbl.clone())
+                    .collect();
+                let active_res_tab = tab.active_result_tab;
+                let (cols, all_rows, exec_ms, payload_bytes, error_msg, is_live) =
+                    match active_res_tab {
+                        crate::app::ResultTabTarget::Pinned(i) => {
+                            if let Some((_, snap)) = tab.pinned_results.get(i) {
+                                (
+                                    snap.columns.clone(),
+                                    snap.rows.clone(),
+                                    snap.exec_ms,
+                                    snap.payload_bytes,
+                                    snap.error.clone(),
+                                    snap.is_live,
+                                )
+                            } else {
+                                (
+                                    tab.columns.clone(),
+                                    tab.rows.clone(),
+                                    tab.exec_ms,
+                                    tab.payload_bytes,
+                                    tab.error.clone(),
+                                    tab.is_live,
+                                )
+                            }
+                        }
+                        crate::app::ResultTabTarget::Latest => (
+                            tab.columns.clone(),
+                            tab.rows.clone(),
+                            tab.exec_ms,
+                            tab.payload_bytes,
+                            tab.error.clone(),
+                            tab.is_live,
+                        ),
+                    };
                 (
-                    tab.rows.len(),
-                    tab.exec_ms,
-                    tab.payload_bytes,
+                    all_rows.len(),
+                    exec_ms,
+                    payload_bytes,
                     tab.running,
-                    tab.error.clone(),
-                    tab.is_live,
-                    tab.columns.clone(),
-                    tab.rows.clone(),
+                    error_msg,
+                    is_live,
+                    cols,
+                    all_rows,
+                    tab.result_history.len(),
+                    tab.result_history_idx,
+                    pinned_labels,
+                    active_res_tab,
                 )
             };
 
@@ -1367,6 +1781,102 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                     }
                 })
                 .unwrap_or(0.0);
+
+            // Result tabs + history + pin bar (Output + pinned result snapshots)
+            let mut switch_res_tab: Option<crate::app::ResultTabTarget> = None;
+            let mut unpin_idx: Option<usize> = None;
+            let mut hist_nav: Option<bool> = None;
+            let mut do_pin = false;
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(stroke::THIN, p.border_subtle))
+                .inner_margin(Margin::symmetric(16, 4))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let latest_sel = active_res_tab == crate::app::ResultTabTarget::Latest;
+                        if ui
+                            .selectable_label(
+                                latest_sel,
+                                RichText::new("Output").font(font_sans_semibold(11.5)),
+                            )
+                            .clicked()
+                        {
+                            switch_res_tab = Some(crate::app::ResultTabTarget::Latest);
+                        }
+                        for (idx, lbl) in pinned_labels.iter().enumerate() {
+                            let is_sel = active_res_tab == crate::app::ResultTabTarget::Pinned(idx);
+                            if ui
+                                .selectable_label(
+                                    is_sel,
+                                    RichText::new(format!("Pin: {lbl}")).font(font_sans_medium(11.5)),
+                                )
+                                .clicked()
+                            {
+                                switch_res_tab = Some(crate::app::ResultTabTarget::Pinned(idx));
+                            }
+                            if link_button(ui, "×")
+                                .on_hover_text("Unpin result")
+                                .clicked()
+                            {
+                                unpin_idx = Some(idx);
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if is_live
+                                && active_res_tab == crate::app::ResultTabTarget::Latest
+                                && secondary_button_sized(ui, "Pin", 0.0, control_h() - 6.0)
+                                    .on_hover_text("Pin current result so re-running won't overwrite it")
+                                    .clicked()
+                            {
+                                do_pin = true;
+                            }
+                            if history_len > 0 {
+                                let cur = history_idx.unwrap_or(history_len.saturating_sub(1));
+                                let can_back = cur > 0;
+                                let can_fwd = cur + 1 < history_len;
+                                if ui
+                                    .add_enabled_ui(can_fwd, |ui| {
+                                        secondary_button_sized(ui, "→", 22.0, control_h() - 6.0)
+                                            .on_hover_text("Next result (Alt+Right)")
+                                            .clicked()
+                                    })
+                                    .inner
+                                {
+                                    hist_nav = Some(false);
+                                }
+                                ui.label(
+                                    RichText::new(format!("{}/{}", cur + 1, history_len))
+                                        .font(font_mono(font::SMALL))
+                                        .color(p.muted),
+                                );
+                                if ui
+                                    .add_enabled_ui(can_back, |ui| {
+                                        secondary_button_sized(ui, "←", 22.0, control_h() - 6.0)
+                                            .on_hover_text("Previous result (Alt+Left)")
+                                            .clicked()
+                                    })
+                                    .inner
+                                {
+                                    hist_nav = Some(true);
+                                }
+                            }
+                        });
+                    });
+                });
+            if let Some(target) = switch_res_tab {
+                app.active_sql_tab_mut().active_result_tab = target;
+            }
+            if let Some(idx) = unpin_idx {
+                app.unpin_result(idx);
+            }
+            if let Some(back) = hist_nav {
+                app.navigate_result_history(back);
+            }
+            if do_pin {
+                app.pin_current_result();
+            }
 
             egui::Frame::NONE
                 .fill(p.panel)

@@ -111,7 +111,41 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for conn in conns {
+                    let groups = [
+                        (Environment::Production, "PRODUCTION", true),
+                        (Environment::Staging, "STAGING", false),
+                        (Environment::Local, "LOCAL", false),
+                    ];
+                    for (env_kind, group_label, show_ro) in groups {
+                        let group_conns: Vec<_> = conns
+                            .iter()
+                            .filter(|c| c.environment == env_kind)
+                            .cloned()
+                            .collect();
+                        if group_conns.is_empty() {
+                            continue;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let dot_c = fx::env_accent_color(env_kind);
+                            let (dr, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                            ui.painter().circle_filled(dr.center(), 3.0, dot_c);
+                            ui.label(
+                                RichText::new(format!("{group_label} · {}", group_conns.len()))
+                                    .font(font_sans_semibold(10.5))
+                                    .color(p.secondary),
+                            );
+                            if show_ro {
+                                fx::draw_value_pill(
+                                    ui,
+                                    "RO",
+                                    Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 28),
+                                    Color32::from_rgb(0xdc, 0x26, 0x26),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                        for conn in group_conns {
                         let is_active = conn.id == active_id && app.is_live_connection;
                         let is_editing = editing_id.as_deref() == Some(conn.id.as_str());
                         let border_c = if is_editing {
@@ -283,6 +317,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         }
                         ui.add_space(6.0);
                     }
+                    ui.add_space(6.0);
+                    }
                 });
         });
 
@@ -310,7 +346,8 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                         );
                         ui.add_space(12.0);
 
-                        // Paste connection URL quick-fill (postgres:// or mysql://)
+                        // Paste connection URL quick-fill (postgres:// or mysql://) — hidden for local SQLite file mode
+                        if app.conn_form.kind != DbKind::Sqlite {
                         form_label(ui, t.import_from_url);
                         ui.horizontal(|ui| {
                             ui.add(
@@ -347,7 +384,74 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
                                 }
                             }
                         });
+                        ui.add_space(8.0);
+                        // Collapsible DataGrip / DBeaver local connection importer
+                        let import_open_id = egui::Id::unique("conn_import_open");
+                        let import_buf_id = egui::Id::unique("conn_import_buf");
+                        let mut import_open = ui
+                            .ctx()
+                            .memory(|m| m.data.get_temp::<bool>(import_open_id).unwrap_or(false));
+                        let toggle_lbl = if import_open {
+                            "▾ Hide DataGrip / DBeaver importer"
+                        } else {
+                            "▸ Import from DataGrip (XML) or DBeaver (JSON)"
+                        };
+                        if link_button(ui, toggle_lbl).clicked() {
+                            import_open = !import_open;
+                            ui.ctx()
+                                .memory_mut(|m| m.data.insert_temp(import_open_id, import_open));
+                        }
+                        if import_open {
+                            ui.add_space(6.0);
+                            let mut buf = ui
+                                .ctx()
+                                .memory(|m| m.data.get_temp::<String>(import_buf_id).unwrap_or_default());
+                            egui::Frame::NONE
+                                .fill(p.panel)
+                                .stroke(Stroke::new(stroke::THIN, p.border))
+                                .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::multiline(&mut buf)
+                                            .hint_text("Paste dataSources.xml or data-sources.json here (passwords are never imported)")
+                                            .font(font_mono(font::SMALL))
+                                            .desired_rows(4)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.horizontal(|ui| {
+                                        if secondary_button(ui, "Import").clicked() {
+                                            match crate::import::parse_import_auto(&buf) {
+                                                Ok(parsed) => {
+                                                    let added = app.import_connections(parsed);
+                                                    buf.clear();
+                                                    import_open = false;
+                                                    ui.ctx().memory_mut(|m| {
+                                                        m.data.insert_temp(import_open_id, false);
+                                                    });
+                                                    app.show_toast(
+                                                        format!("Imported {added} connection(s) (passwords excluded)"),
+                                                        false,
+                                                    );
+                                                }
+                                                Err(err) => {
+                                                    app.show_toast(err, true);
+                                                }
+                                            }
+                                        }
+                                        ui.label(
+                                            RichText::new("Passwords are never imported.")
+                                                .font(font_sans_medium(font::SMALL))
+                                                .color(p.muted),
+                                        );
+                                    });
+                                });
+                            ui.ctx()
+                                .memory_mut(|m| m.data.insert_temp(import_buf_id, buf));
+                        }
                         ui.add_space(14.0);
+                        }
 
                         form_label(ui, t.database_engine);
                         ui.add_space(2.0);
@@ -449,16 +553,30 @@ pub fn show(app: &mut DbClientApp, ui: &mut egui::Ui) {
 
                         if app.conn_form.kind == DbKind::Sqlite {
                             form_label(ui, "Database File Path");
-                            ui.add(
-                                TextEdit::singleline(&mut app.conn_form.database)
-                                    .hint_text("/path/to/database.db or :memory:")
-                                    .font(font_mono(font::MONO))
-                                    .desired_width(f32::INFINITY)
-                                    .min_size(Vec2::new(0.0, control_h() + 4.0))
-                                    .align(egui::Align2::LEFT_CENTER)
-                                    .margin(Margin::symmetric(size::PAD_X as i8, 0)),
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let btn_reserve = 112.0;
+                                let input_w = (ui.available_width() - btn_reserve).max(160.0);
+                                ui.add(
+                                    TextEdit::singleline(&mut app.conn_form.database)
+                                        .hint_text("/path/to/database.db or :memory:")
+                                        .font(font_mono(font::MONO))
+                                        .desired_width(input_w)
+                                        .min_size(Vec2::new(input_w, control_h() + 4.0))
+                                        .align(egui::Align2::LEFT_CENTER)
+                                        .margin(Margin::symmetric(size::PAD_X as i8, 0)),
+                                );
+                                if secondary_button(ui, "Open File…").clicked() {
+                                    app.pick_sqlite_file_async(ctx.clone());
+                                }
+                            });
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new("Pilih file SQLite lokal (.db / .sqlite / .sqlite3) atau ketik path / :memory:.")
+                                    .font(font_sans_medium(font::SMALL))
+                                    .color(p.muted),
                             );
-                            ui.add_space(16.0);
+                            ui.add_space(14.0);
                         } else {
                         ui.horizontal(|ui| {
                             ui.vertical(|ui| {

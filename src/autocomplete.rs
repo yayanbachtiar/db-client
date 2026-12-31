@@ -554,12 +554,14 @@ mod tests {
                     data_type: "int".into(),
                     is_primary_key: true,
                     is_numeric: true,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "email".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
             ],
         );
@@ -571,12 +573,14 @@ mod tests {
                     data_type: "decimal(18,2)".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "user_id".into(),
                     data_type: "int".into(),
                     is_primary_key: false,
                     is_numeric: true,
+                    ..Default::default()
                 },
             ],
         );
@@ -647,24 +651,28 @@ mod tests {
                     data_type: "bigint".into(),
                     is_primary_key: true,
                     is_numeric: true,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "name".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "phone".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
                 ColumnInfo {
                     name: "alt_phone".into(),
                     data_type: "varchar".into(),
                     is_primary_key: false,
                     is_numeric: false,
+                    ..Default::default()
                 },
             ],
         );
@@ -693,6 +701,7 @@ mod tests {
                 data_type: "varchar".into(),
                 is_primary_key: false,
                 is_numeric: false,
+                ..Default::default()
             }],
         );
         let tables = vec![TableInfo {

@@ -7,8 +7,9 @@ use egui::{Context, KeyboardShortcut, Modifiers};
 use tokio::runtime::Runtime;
 
 use crate::driver::{
-    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment, QueryResult,
-    RowChange, SortDirection, TableFilter, TableInfo, TablePageRequest,
+    ApplyChangesResult, ColumnInfo, ConnectionConfig, DbDriver, DbKind, Environment, ProcessInfo,
+    QueryResult, RowChange, SortDirection, TableFilter, TableInfo, TablePageRequest,
+    TableStructure,
 };
 use crate::error::AppError;
 use crate::i18n;
@@ -70,6 +71,42 @@ impl ActiveDriver {
         }
     }
 
+    pub async fn describe_table(
+        &self,
+        schema: &str,
+        table: &str,
+    ) -> Result<TableStructure, AppError> {
+        match self {
+            Self::Postgres(d) => d.describe_table(schema, table).await,
+            Self::Mysql(d) => d.describe_table(schema, table).await,
+            Self::Sqlite(d) => d.describe_table(schema, table).await,
+        }
+    }
+
+    pub async fn list_processes(&self) -> Result<Vec<ProcessInfo>, AppError> {
+        match self {
+            Self::Postgres(d) => d.list_processes().await,
+            Self::Mysql(d) => d.list_processes().await,
+            Self::Sqlite(d) => d.list_processes().await,
+        }
+    }
+
+    pub async fn cancel_process(&self, id: i64) -> Result<bool, AppError> {
+        match self {
+            Self::Postgres(d) => d.cancel_process(id).await,
+            Self::Mysql(d) => d.cancel_process(id).await,
+            Self::Sqlite(d) => d.cancel_process(id).await,
+        }
+    }
+
+    pub async fn terminate_process(&self, id: i64) -> Result<bool, AppError> {
+        match self {
+            Self::Postgres(d) => d.terminate_process(id).await,
+            Self::Mysql(d) => d.terminate_process(id).await,
+            Self::Sqlite(d) => d.terminate_process(id).await,
+        }
+    }
+
     pub async fn fetch_table_page(&self, req: &TablePageRequest) -> Result<QueryResult, AppError> {
         match self {
             Self::Postgres(d) => d.fetch_table_page(req).await,
@@ -116,6 +153,15 @@ pub enum GridViewMode {
     Structure,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructureSubTab {
+    #[default]
+    Columns,
+    Indexes,
+    ForeignKeys,
+    Ddl,
+}
+
 #[derive(Clone, Debug)]
 pub enum ConnFeedback {
     Info(String),
@@ -132,6 +178,23 @@ pub struct Toast {
 }
 
 #[derive(Clone, Debug)]
+pub struct ResultSnapshot {
+    pub sql: String,
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<String>>,
+    pub exec_ms: u64,
+    pub payload_bytes: usize,
+    pub error: Option<String>,
+    pub is_live: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResultTabTarget {
+    Latest,
+    Pinned(usize),
+}
+
+#[derive(Clone, Debug)]
 pub struct SqlTab {
     pub id: u64,
     pub title: String,
@@ -143,6 +206,10 @@ pub struct SqlTab {
     pub running: bool,
     pub error: Option<String>,
     pub is_live: bool,
+    pub result_history: Vec<ResultSnapshot>,
+    pub result_history_idx: Option<usize>,
+    pub pinned_results: Vec<(String, ResultSnapshot)>,
+    pub active_result_tab: ResultTabTarget,
 }
 
 pub enum AsyncEvent {
@@ -156,6 +223,30 @@ pub enum AsyncEvent {
         table: String,
         result: Result<Vec<ColumnInfo>, AppError>,
     },
+    StructureLoaded {
+        schema: String,
+        table: String,
+        result: Result<TableStructure, AppError>,
+    },
+    SqliteFilePicked(Option<String>),
+    ProcessesLoaded(Result<Vec<ProcessInfo>, AppError>),
+    ProcessActionFinished {
+        id: i64,
+        terminate: bool,
+        result: Result<bool, AppError>,
+    },
+    IndexDdlFinished {
+        schema: String,
+        table: String,
+        message: String,
+        result: Result<QueryResult, AppError>,
+    },
+    GlobalSearchProgress {
+        done: usize,
+        total: usize,
+        hits: Vec<crate::global_search::SearchHit>,
+    },
+    GlobalSearchFinished,
     PageLoaded {
         sql: String,
         table: String,
@@ -282,6 +373,7 @@ pub struct ConnectionSession {
     pub live_columns: Vec<ColumnInfo>,
     pub live_rows: Vec<Vec<String>>,
     pub table_columns_cache: HashMap<String, Vec<ColumnInfo>>,
+    pub structure_cache: HashMap<(String, String), TableStructure>,
     pub page: usize,
     pub page_size: usize,
     pub page_has_more: bool,
@@ -290,6 +382,7 @@ pub struct ConnectionSession {
     pub sort_column: Option<String>,
     pub sort_desc: bool,
     pub hidden_columns: HashSet<String>,
+    pub hidden_columns_by_table: HashMap<String, HashSet<String>>,
     pub pending_edits: Vec<PendingEdit>,
     pub pending_deletes: Vec<(String, String, String)>,
     pub pending_inserts: Vec<(String, Vec<(String, String)>)>,
@@ -311,6 +404,10 @@ impl Default for ConnectionSession {
                 running: false,
                 error: None,
                 is_live: false,
+                result_history: Vec::new(),
+                result_history_idx: None,
+                pinned_results: Vec::new(),
+                active_result_tab: ResultTabTarget::Latest,
             }],
             active_sql_tab_id: 1,
             next_sql_tab_id: 2,
@@ -323,6 +420,7 @@ impl Default for ConnectionSession {
             live_columns: Vec::new(),
             live_rows: Vec::new(),
             table_columns_cache: HashMap::new(),
+            structure_cache: HashMap::new(),
             page: 1,
             page_size: 50,
             page_has_more: false,
@@ -331,6 +429,7 @@ impl Default for ConnectionSession {
             sort_column: None,
             sort_desc: false,
             hidden_columns: HashSet::new(),
+            hidden_columns_by_table: HashMap::new(),
             pending_edits: Vec::new(),
             pending_deletes: Vec::new(),
             pending_inserts: Vec::new(),
@@ -349,9 +448,34 @@ impl ConnectionSession {
 pub struct DbClientApp {
     pub screen: Screen,
     pub grid_view_mode: GridViewMode,
+    pub structure_sub_tab: StructureSubTab,
     pub show_inspector: bool,
     pub show_sidebar: bool,
     pub inspected_cell: Option<(String, String, String)>,
+    pub inspector_field_search: String,
+    pub inspector_row_drafts: HashMap<String, String>,
+    pub inspector_draft_pk: Option<String>,
+    pub show_add_index: bool,
+    pub new_index_name: String,
+    pub new_index_cols: Vec<String>,
+    pub new_index_unique: bool,
+    pub confirm_drop_index: Option<String>,
+    pub show_process_list_modal: bool,
+    pub processes: Vec<ProcessInfo>,
+    pub processes_loading: bool,
+    pub processes_error: Option<String>,
+    pub process_search: String,
+    pub confirm_process_action: Option<(i64, bool)>,
+    pub saved_views: Vec<store::TableViewPreset>,
+    pub new_view_name: String,
+    pub show_global_search_modal: bool,
+    pub global_search_query: String,
+    pub global_search_exact: bool,
+    pub global_search_running: bool,
+    pub global_search_progress: (usize, usize),
+    pub global_search_results: Vec<crate::global_search::SearchHit>,
+    pub global_search_stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub global_search_prod_ack: bool,
     pub connections: Vec<ConnectionConfig>,
     pub active_connection_id: String,
     pub active_driver: Option<ActiveDriver>,
@@ -375,6 +499,9 @@ pub struct DbClientApp {
     pub query_log: Vec<crate::telemetry::QueryLogEntry>,
     pub show_query_log: bool,
     pub table_columns_cache: HashMap<String, Vec<ColumnInfo>>,
+    pub structure_cache: HashMap<(String, String), TableStructure>,
+    pub structure_loading: HashSet<(String, String)>,
+    pub structure_error: Option<String>,
     pub columns_loading: HashSet<String>,
     pub columns_failed: HashSet<String>,
     pub prod_write_unlocked: bool,
@@ -399,6 +526,7 @@ pub struct DbClientApp {
     pub page_size: usize,
     pub page_has_more: bool,
     pub hidden_columns: HashSet<String>,
+    pub hidden_columns_by_table: HashMap<String, HashSet<String>>,
     pub show_col_picker: bool,
     pub show_shortcuts_modal: bool,
     pub show_settings_modal: bool,
@@ -456,10 +584,16 @@ pub struct DbClientApp {
     pub conn_feedback: Option<ConnFeedback>,
     pub conn_busy: bool,
 
+    // Demo mode & Kestrel-inspired workbench state
+    pub demo_mode: bool,
+    pub danger_modal_prod_ack: bool,
+    pub sql_results_dock_right: bool,
+
     // Async runtime bridge
     runtime: Runtime,
     event_tx: Sender<AsyncEvent>,
     event_rx: Receiver<AsyncEvent>,
+    running_query_handles: HashMap<u64, tokio::task::AbortHandle>,
 
     // Native macOS vibrancy backing (no-op on other platforms)
     vibrancy: crate::macos_vibrancy::VibrancyState,
@@ -467,6 +601,10 @@ pub struct DbClientApp {
 
 impl DbClientApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_demo(cc, false)
+    }
+
+    pub fn new_with_demo(cc: &eframe::CreationContext<'_>, demo_mode: bool) -> Self {
         let settings = store::load_settings();
         i18n::set_lang(settings.language);
         crate::theme::set_theme_mode_quiet(settings.theme);
@@ -478,47 +616,160 @@ impl DbClientApp {
         let runtime = Runtime::new().expect("failed to initialize tokio runtime");
         let (event_tx, event_rx) = mpsc::channel();
 
-        let saved = store::load_connections().unwrap_or_default();
-        // Always launch on Connections so DataGrid and SQL Editor stay scoped inside an active connection.
-        let start_screen = Screen::Connections;
-        let active_connection_id = String::new();
+        let (saved, start_screen, active_connection_id, is_live, open_conns, tables, live_cols, live_rows, active_schema, active_table, open_tabs, demo_sql_tab) =
+            if demo_mode {
+                let conns = crate::mock::demo_connections();
+                let active = conns[0].id.clone();
+                let tables = crate::mock::demo_tables();
+                let (cols, rows) = crate::mock::demo_table_data("orders");
+                let bytes = crate::telemetry::estimate_rows_bytes(&rows);
+                let sql = crate::mock::demo_sql_default().to_string();
+                let snap = ResultSnapshot {
+                    sql: sql.clone(),
+                    columns: cols.clone(),
+                    rows: rows.clone(),
+                    exec_ms: 14,
+                    payload_bytes: bytes,
+                    error: None,
+                    is_live: true,
+                };
+                let tab = SqlTab {
+                    id: 1,
+                    title: "orders.sql".into(),
+                    sql,
+                    columns: cols.clone(),
+                    rows: rows.clone(),
+                    exec_ms: 14,
+                    payload_bytes: bytes,
+                    running: false,
+                    error: None,
+                    is_live: true,
+                    result_history: vec![snap],
+                    result_history_idx: Some(0),
+                    pinned_results: Vec::new(),
+                    active_result_tab: ResultTabTarget::Latest,
+                };
+                (
+                    conns,
+                    Screen::DataGrid,
+                    active.clone(),
+                    true,
+                    vec![active],
+                    tables,
+                    cols,
+                    rows,
+                    "public".to_string(),
+                    "orders".to_string(),
+                    vec!["orders".to_string()],
+                    tab,
+                )
+            } else {
+                let saved = store::load_connections().unwrap_or_default();
+                let tab = SqlTab {
+                    id: 1,
+                    title: "Query 1".into(),
+                    sql: String::new(),
+                    columns: Vec::new(),
+                    rows: Vec::new(),
+                    exec_ms: 0,
+                    payload_bytes: 0,
+                    running: false,
+                    error: None,
+                    is_live: false,
+                    result_history: Vec::new(),
+                    result_history_idx: None,
+                    pinned_results: Vec::new(),
+                    active_result_tab: ResultTabTarget::Latest,
+                };
+                // Always launch on Connections so DataGrid and SQL Editor stay scoped inside an active connection.
+                (
+                    saved,
+                    Screen::Connections,
+                    String::new(),
+                    false,
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    String::new(),
+                    String::new(),
+                    Vec::new(),
+                    tab,
+                )
+            };
 
         Self {
             screen: start_screen,
             grid_view_mode: GridViewMode::Data,
+            structure_sub_tab: StructureSubTab::Columns,
             show_inspector: false,
             show_sidebar: true,
             inspected_cell: None,
+            inspector_field_search: String::new(),
+            inspector_row_drafts: HashMap::new(),
+            inspector_draft_pk: None,
+            show_add_index: false,
+            new_index_name: String::new(),
+            new_index_cols: Vec::new(),
+            new_index_unique: false,
+            confirm_drop_index: None,
+            show_process_list_modal: false,
+            processes: Vec::new(),
+            processes_loading: false,
+            processes_error: None,
+            process_search: String::new(),
+            confirm_process_action: None,
+            saved_views: if demo_mode {
+                Vec::new()
+            } else {
+                store::load_saved_views()
+            },
+            new_view_name: String::new(),
+            show_global_search_modal: false,
+            global_search_query: String::new(),
+            global_search_exact: true,
+            global_search_running: false,
+            global_search_progress: (0, 0),
+            global_search_results: Vec::new(),
+            global_search_stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            global_search_prod_ack: false,
             connections: saved,
             active_connection_id,
             active_driver: None,
             live_drivers: HashMap::new(),
-            open_connections: Vec::new(),
-            is_live_connection: false,
-            tables: Vec::new(),
+            open_connections: open_conns,
+            is_live_connection: is_live,
+            tables,
             tables_loading: false,
             tables_error: None,
             table_search: String::new(),
             row_search: String::new(),
             focus_table_search: false,
-            open_tabs: Vec::new(),
-            active_schema: String::new(),
-            active_table: String::new(),
+            open_tabs,
+            active_schema,
+            active_table,
             page_loading: false,
             page_error: None,
-            page_exec_ms: 0,
-            page_payload_bytes: 0,
+            page_exec_ms: if demo_mode { 14 } else { 0 },
+            page_payload_bytes: if demo_mode {
+                crate::telemetry::estimate_rows_bytes(&live_rows)
+            } else {
+                0
+            },
             query_log: Vec::new(),
             show_query_log: false,
             table_columns_cache: HashMap::new(),
+            structure_cache: HashMap::new(),
+            structure_loading: HashSet::new(),
+            structure_error: None,
             columns_loading: HashSet::new(),
             columns_failed: HashSet::new(),
             prod_write_unlocked: false,
             show_unlock_modal: false,
             unlock_password_input: String::new(),
             unlock_error: None,
-            live_columns: Vec::new(),
-            live_rows: Vec::new(),
+            live_columns: live_cols,
+            live_rows,
             pending_page_reload: false,
             filters_by_table: HashMap::new(),
             raw_where_by_table: HashMap::new(),
@@ -535,6 +786,7 @@ impl DbClientApp {
             page_size: 50,
             page_has_more: false,
             hidden_columns: HashSet::new(),
+            hidden_columns_by_table: HashMap::new(),
             show_col_picker: false,
             show_shortcuts_modal: false,
             show_settings_modal: false,
@@ -556,34 +808,39 @@ impl DbClientApp {
             palette_query: String::new(),
             palette_selected: 0,
             palette_opened_at: Instant::now(),
-            sql_tabs: vec![SqlTab {
-                id: 1,
-                title: "Query 1".into(),
-                sql: String::new(),
-                columns: Vec::new(),
-                rows: Vec::new(),
-                exec_ms: 0,
-                payload_bytes: 0,
-                running: false,
-                error: None,
-                is_live: false,
-            }],
+            sql_tabs: vec![demo_sql_tab],
             active_sql_tab_id: 1,
             next_sql_tab_id: 2,
-            sql_history: store::load_history()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|sql| QueryHistoryItem { sql })
-                .collect(),
+            sql_history: if demo_mode {
+                Vec::new()
+            } else {
+                store::load_history()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|sql| QueryHistoryItem { sql })
+                    .collect()
+            },
             sql_history_search: String::new(),
-            saved_queries: store::load_saved_queries().unwrap_or_default(),
+            saved_queries: if demo_mode {
+                Vec::new()
+            } else {
+                store::load_saved_queries().unwrap_or_default()
+            },
             save_query_name: String::new(),
-            pinned_tables_by_conn: store::load_pinned_tables(),
+            pinned_tables_by_conn: if demo_mode {
+                HashMap::new()
+            } else {
+                store::load_pinned_tables()
+            },
             pending_dangerous_sql: None,
             pending_delete_conn: None,
             pending_conn_action: None,
             sessions_by_conn: HashMap::new(),
-            workspaces_by_conn: store::load_workspaces(),
+            workspaces_by_conn: if demo_mode {
+                HashMap::new()
+            } else {
+                store::load_workspaces()
+            },
             workspace_dirty: false,
             workspace_dirty_since: None,
             renaming_sql_tab: None,
@@ -598,9 +855,13 @@ impl DbClientApp {
             editing_conn_id: None,
             conn_feedback: None,
             conn_busy: false,
+            demo_mode,
+            danger_modal_prod_ack: false,
+            sql_results_dock_right: false,
             runtime,
             event_tx,
             event_rx,
+            running_query_handles: HashMap::new(),
             vibrancy,
         }
     }
@@ -719,6 +980,7 @@ impl DbClientApp {
                 live_columns: self.live_columns.clone(),
                 live_rows: self.live_rows.clone(),
                 table_columns_cache: self.table_columns_cache.clone(),
+                structure_cache: self.structure_cache.clone(),
                 page: self.page,
                 page_size: self.page_size,
                 page_has_more: self.page_has_more,
@@ -727,6 +989,7 @@ impl DbClientApp {
                 sort_column: self.sort_column.clone(),
                 sort_desc: self.sort_desc,
                 hidden_columns: self.hidden_columns.clone(),
+                hidden_columns_by_table: self.hidden_columns_by_table.clone(),
                 pending_edits: self.pending_edits.clone(),
                 pending_deletes: self.pending_deletes.clone(),
                 pending_inserts: self.pending_inserts.clone(),
@@ -759,6 +1022,9 @@ impl DbClientApp {
         self.live_columns = session.live_columns;
         self.live_rows = session.live_rows;
         self.table_columns_cache = session.table_columns_cache;
+        self.structure_cache = session.structure_cache;
+        self.structure_loading.clear();
+        self.structure_error = None;
         self.page = session.page;
         self.page_size = session.page_size;
         self.page_has_more = session.page_has_more;
@@ -767,6 +1033,7 @@ impl DbClientApp {
         self.sort_column = session.sort_column;
         self.sort_desc = session.sort_desc;
         self.hidden_columns = session.hidden_columns;
+        self.hidden_columns_by_table = session.hidden_columns_by_table;
         self.pending_edits = session.pending_edits;
         self.pending_deletes = session.pending_deletes;
         self.pending_inserts = session.pending_inserts;
@@ -951,6 +1218,9 @@ impl DbClientApp {
             self.show_diff_drawer = false;
             self.editing_cell = None;
             self.selected_row_pk = None;
+            self.structure_cache.clear();
+            self.structure_loading.clear();
+            self.structure_error = None;
             self.inspected_cell = None;
             self.show_inspector = false;
             self.status_message = None;
@@ -1202,6 +1472,395 @@ impl DbClientApp {
         }
     }
 
+    pub fn active_structure(&self) -> Option<&TableStructure> {
+        if self.active_table.is_empty() {
+            return None;
+        }
+        self.structure_cache
+            .get(&(self.active_schema.clone(), self.active_table.clone()))
+    }
+
+    pub fn ensure_structure_loaded(&mut self, ctx: &Context) {
+        if self.active_table.is_empty() || self.demo_mode {
+            return;
+        }
+        let key = (self.active_schema.clone(), self.active_table.clone());
+        if self.structure_cache.contains_key(&key) || self.structure_loading.contains(&key) {
+            return;
+        }
+        let Some(driver) = self.active_driver.clone() else {
+            return;
+        };
+        self.structure_error = None;
+        self.structure_loading.insert(key.clone());
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        let (schema, table) = key;
+        self.runtime.spawn(async move {
+            let res = driver.describe_table(&schema, &table).await;
+            let _ = tx.send(AsyncEvent::StructureLoaded {
+                schema,
+                table,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn refresh_active_structure(&mut self, ctx: &Context) {
+        if self.active_table.is_empty() {
+            return;
+        }
+        let key = (self.active_schema.clone(), self.active_table.clone());
+        self.structure_cache.remove(&key);
+        self.structure_loading.remove(&key);
+        self.structure_error = None;
+        self.ensure_structure_loaded(ctx);
+    }
+
+    /// Opens a native OS file picker for choosing a local SQLite database file without blocking the UI thread.
+    pub fn pick_sqlite_file_async(&self, ctx: Context) {
+        let tx = self.event_tx.clone();
+        std::thread::spawn(move || {
+            let picked = pick_native_sqlite_file();
+            let _ = tx.send(AsyncEvent::SqliteFilePicked(picked));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Executes an index DDL statement (`CREATE INDEX` / `DROP INDEX`) and refreshes table structure metadata.
+    pub fn execute_index_ddl(&mut self, sql: String, success_msg: String, ctx: Context) {
+        if !self.can_edit_active_table() {
+            self.show_toast(
+                "Connection is read-only. Unlock writes to modify indexes.",
+                true,
+            );
+            return;
+        }
+        let Some(driver) = self.active_driver.clone() else {
+            self.show_toast(i18n::tr().toast_connect_first, true);
+            return;
+        };
+        let schema = self.active_schema.clone();
+        let table = self.active_table.clone();
+        let tx = self.event_tx.clone();
+        self.runtime.spawn(async move {
+            let res = driver.query(&sql).await;
+            let _ = tx.send(AsyncEvent::IndexDdlFinished {
+                schema,
+                table,
+                message: success_msg,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    /// Opens the live Process List / Active Sessions modal and triggers a refresh.
+    pub fn open_process_list(&mut self, ctx: &Context) {
+        if !self.is_live_connection {
+            self.show_toast(i18n::tr().toast_connect_first, true);
+            return;
+        }
+        self.show_process_list_modal = true;
+        self.confirm_process_action = None;
+        self.refresh_process_list(ctx);
+    }
+
+    /// Fetches active server sessions (`pg_stat_activity` / `PROCESSLIST` / SQLite PRAGMAs).
+    pub fn refresh_process_list(&mut self, ctx: &Context) {
+        if self.demo_mode {
+            self.processes_loading = false;
+            self.processes_error = None;
+            self.processes = vec![
+                ProcessInfo {
+                    id: 4128,
+                    user: "app_worker".into(),
+                    database: "shop".into(),
+                    client_addr: "10.0.1.42".into(),
+                    state: "active".into(),
+                    duration_ms: 4820,
+                    query: "SELECT * FROM orders WHERE status = 'pending' ORDER BY created_at DESC;".into(),
+                },
+                ProcessInfo {
+                    id: 4091,
+                    user: "readonly".into(),
+                    database: "shop".into(),
+                    client_addr: "10.0.2.15".into(),
+                    state: "idle".into(),
+                    duration_ms: 12400,
+                    query: "SELECT count(*) FROM customers;".into(),
+                },
+            ];
+            return;
+        }
+        let Some(driver) = self.active_driver.clone() else {
+            return;
+        };
+        self.processes_loading = true;
+        self.processes_error = None;
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let res = driver.list_processes().await;
+            let _ = tx.send(AsyncEvent::ProcessesLoaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Saves the active table's raw WHERE, sort, hidden columns, and page size as a named preset.
+    pub fn save_current_table_view(&mut self) {
+        if self.active_table.is_empty() {
+            return;
+        }
+        let name = self.new_view_name.trim().to_string();
+        if name.is_empty() {
+            self.show_toast("Enter a view name first", true);
+            return;
+        }
+        let preset = store::TableViewPreset {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.clone(),
+            connection_id: self.active_connection_id.clone(),
+            schema: self.active_schema.clone(),
+            table: self.active_table.clone(),
+            raw_where: self.current_raw_where().map(|s| s.to_string()),
+            sort_column: self.sort_column.clone(),
+            sort_desc: self.sort_desc,
+            hidden_columns: self.hidden_columns.iter().cloned().collect(),
+            page_size: self.page_size,
+        };
+        self.saved_views.push(preset);
+        self.new_view_name.clear();
+        if !self.demo_mode {
+            let _ = store::save_saved_views(&self.saved_views);
+        }
+        self.show_toast(format!("Saved view '{name}'"), false);
+    }
+
+    pub fn apply_table_view(&mut self, view: &store::TableViewPreset) {
+        if self.active_table != view.table {
+            self.select_table(&view.table);
+        }
+        if let Some(ref raw) = view.raw_where
+            && !raw.trim().is_empty()
+        {
+            self.raw_where_by_table
+                .insert(view.table.clone(), raw.clone());
+        } else {
+            self.raw_where_by_table.remove(&view.table);
+        }
+        self.sort_column = view.sort_column.clone();
+        self.sort_desc = view.sort_desc;
+        self.hidden_columns = view.hidden_columns.iter().cloned().collect();
+        self.hidden_columns_by_table
+            .insert(view.table.clone(), self.hidden_columns.clone());
+        if matches!(view.page_size, 25 | 50 | 100) {
+            self.page_size = view.page_size;
+        }
+        self.page = 1;
+        if self.is_live_connection {
+            self.pending_page_reload = true;
+        }
+        self.show_toast(format!("Applied view '{}'", view.name), false);
+    }
+
+    pub fn delete_table_view(&mut self, id: &str) {
+        self.saved_views.retain(|v| v.id != id);
+        if !self.demo_mode {
+            let _ = store::save_saved_views(&self.saved_views);
+        }
+    }
+
+    pub fn stop_global_search(&mut self) {
+        self.global_search_stop
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.global_search_running = false;
+    }
+
+    pub fn start_global_search(&mut self, ctx: &Context) {
+        let needle = self.global_search_query.trim().to_string();
+        if needle.is_empty() {
+            self.show_toast("Enter a search term first", true);
+            return;
+        }
+        if !self.is_live_connection {
+            self.show_toast(i18n::tr().toast_connect_first, true);
+            return;
+        }
+        let is_prod = self
+            .active_connection()
+            .is_some_and(|c| c.environment.is_read_only());
+        if is_prod && !self.global_search_exact && !self.global_search_prod_ack {
+            self.show_toast("Check the production scan acknowledgment first", true);
+            return;
+        }
+
+        self.global_search_results.clear();
+        self.global_search_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = self.global_search_stop.clone();
+
+        if self.demo_mode {
+            let q_low = needle.to_ascii_lowercase();
+            let mut hits = Vec::new();
+            for tbl in &self.tables {
+                let (cols, rows) = crate::mock::demo_table_data(&tbl.name);
+                let pk_idx = cols.iter().position(|c| c.is_primary_key).unwrap_or(0);
+                let pk_col = cols.get(pk_idx).map(|c| c.name.clone()).unwrap_or_else(|| "id".into());
+                for r in rows {
+                    for (ci, val) in r.iter().enumerate() {
+                        let matched = if self.global_search_exact {
+                            val.eq_ignore_ascii_case(&needle)
+                        } else {
+                            val.to_ascii_lowercase().contains(&q_low)
+                        };
+                        if matched {
+                            hits.push(crate::global_search::SearchHit {
+                                schema: tbl.schema.clone(),
+                                table: tbl.name.clone(),
+                                column: cols.get(ci).map(|c| c.name.clone()).unwrap_or_default(),
+                                pk_column: pk_col.clone(),
+                                pk_value: r.get(pk_idx).cloned().unwrap_or_default(),
+                                value: val.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+            self.global_search_progress = (self.tables.len(), self.tables.len());
+            self.global_search_results = hits;
+            self.global_search_running = false;
+            return;
+        }
+
+        let Some(driver) = self.active_driver.clone() else {
+            return;
+        };
+        let kind = self
+            .active_connection()
+            .map(|c| c.kind)
+            .unwrap_or(DbKind::Postgres);
+        let tables = self.tables.clone();
+        let total = tables.len();
+        let exact = self.global_search_exact;
+        let cols_cache = self.table_columns_cache.clone();
+        self.global_search_running = true;
+        self.global_search_progress = (0, total);
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+
+        self.runtime.spawn(async move {
+            let needle_low = needle.to_ascii_lowercase();
+            for (idx, tbl) in tables.into_iter().enumerate() {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let cols = if let Some(cached) = cols_cache.get(&tbl.name) {
+                    cached.clone()
+                } else {
+                    driver
+                        .list_columns(&tbl.schema, &tbl.name)
+                        .await
+                        .unwrap_or_default()
+                };
+                let mut hits = Vec::new();
+                if let Some(sql) = crate::global_search::build_table_search_sql(
+                    kind,
+                    &tbl.schema,
+                    &tbl.name,
+                    &cols,
+                    &needle,
+                    exact,
+                    5,
+                ) && let Ok(res) = driver.query(&sql).await
+                {
+                    let pk_idx = res
+                        .columns
+                        .iter()
+                        .position(|c| c.is_primary_key)
+                        .unwrap_or(0);
+                    let pk_col = res
+                        .columns
+                        .get(pk_idx)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "id".into());
+                    for row in res.rows {
+                        let pk_val = row
+                            .get(pk_idx)
+                            .map(|v| match v {
+                                serde_json::Value::Null => "NULL".to_string(),
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            })
+                            .unwrap_or_default();
+                        for (ci, v) in row.iter().enumerate() {
+                            let s = match v {
+                                serde_json::Value::Null => "NULL".to_string(),
+                                serde_json::Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            let matched = if exact {
+                                s.eq_ignore_ascii_case(&needle)
+                            } else {
+                                s.to_ascii_lowercase().contains(&needle_low)
+                            };
+                            if matched {
+                                hits.push(crate::global_search::SearchHit {
+                                    schema: tbl.schema.clone(),
+                                    table: tbl.name.clone(),
+                                    column: res
+                                        .columns
+                                        .get(ci)
+                                        .map(|c| c.name.clone())
+                                        .unwrap_or_default(),
+                                    pk_column: pk_col.clone(),
+                                    pk_value: pk_val.clone(),
+                                    value: s,
+                                });
+                            }
+                        }
+                    }
+                }
+                let _ = tx.send(AsyncEvent::GlobalSearchProgress {
+                    done: idx + 1,
+                    total,
+                    hits,
+                });
+                ctx.request_repaint();
+            }
+            let _ = tx.send(AsyncEvent::GlobalSearchFinished);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Cancels a running query (`terminate = false`) or terminates a backend session (`terminate = true`).
+    pub fn run_process_action(&mut self, id: i64, terminate: bool, ctx: &Context) {
+        if self.demo_mode {
+            self.processes.retain(|p| !terminate || p.id != id);
+            let label = if terminate { "terminated" } else { "cancelled" };
+            self.show_toast(format!("Demo: process {id} {label}"), false);
+            return;
+        }
+        let Some(driver) = self.active_driver.clone() else {
+            return;
+        };
+        let tx = self.event_tx.clone();
+        let ctx = ctx.clone();
+        self.runtime.spawn(async move {
+            let res = if terminate {
+                driver.terminate_process(id).await
+            } else {
+                driver.cancel_process(id).await
+            };
+            let _ = tx.send(AsyncEvent::ProcessActionFinished {
+                id,
+                terminate,
+                result: res,
+            });
+            ctx.request_repaint();
+        });
+    }
+
     pub fn start_load_page(&mut self, ctx: Context) {
         let Some(driver) = self.active_driver.clone() else {
             return;
@@ -1377,6 +2036,95 @@ impl DbClientApp {
                         }
                     }
                 }
+                AsyncEvent::StructureLoaded {
+                    schema,
+                    table,
+                    result,
+                } => {
+                    let key = (schema, table.clone());
+                    self.structure_loading.remove(&key);
+                    match result {
+                        Ok(structure) => {
+                            self.structure_error = None;
+                            self.table_columns_cache
+                                .insert(table, structure.columns.clone());
+                            self.structure_cache.insert(key, structure);
+                        }
+                        Err(err) => {
+                            self.structure_error = Some(err.to_string());
+                        }
+                    }
+                }
+                AsyncEvent::SqliteFilePicked(Some(path)) => {
+                    let trimmed = path.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.conn_form.database = trimmed.clone();
+                        if self.conn_form.name.trim().is_empty()
+                            && let Some(stem) = std::path::Path::new(&trimmed)
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                        {
+                            self.conn_form.name = stem.to_string();
+                        }
+                        self.show_toast("SQLite file selected", false);
+                    }
+                }
+                AsyncEvent::SqliteFilePicked(None) => {}
+                AsyncEvent::ProcessesLoaded(res) => {
+                    self.processes_loading = false;
+                    match res {
+                        Ok(list) => {
+                            self.processes_error = None;
+                            self.processes = list;
+                        }
+                        Err(err) => {
+                            self.processes_error = Some(err.to_string());
+                        }
+                    }
+                }
+                AsyncEvent::ProcessActionFinished {
+                    id,
+                    terminate,
+                    result,
+                } => {
+                    match result {
+                        Ok(_) => {
+                            let verb = if terminate { "terminated" } else { "cancelled" };
+                            self.show_toast(format!("Process {id} {verb}"), false);
+                            self.refresh_process_list(&ctx);
+                        }
+                        Err(err) => {
+                            self.show_toast(err.to_string(), true);
+                        }
+                    }
+                }
+                AsyncEvent::IndexDdlFinished {
+                    schema,
+                    table,
+                    message,
+                    result,
+                } => match result {
+                    Ok(_) => {
+                        self.show_add_index = false;
+                        self.new_index_name.clear();
+                        self.new_index_cols.clear();
+                        self.new_index_unique = false;
+                        self.confirm_drop_index = None;
+                        self.structure_cache.remove(&(schema, table));
+                        self.show_toast(message, false);
+                        self.ensure_structure_loaded(&ctx);
+                    }
+                    Err(err) => {
+                        self.show_toast(err.to_string(), true);
+                    }
+                },
+                AsyncEvent::GlobalSearchProgress { done, total, hits } => {
+                    self.global_search_progress = (done, total);
+                    self.global_search_results.extend(hits);
+                }
+                AsyncEvent::GlobalSearchFinished => {
+                    self.global_search_running = false;
+                }
                 AsyncEvent::PageLoaded {
                     sql,
                     table,
@@ -1456,6 +2204,7 @@ impl DbClientApp {
                     sql,
                     result,
                 } => {
+                    self.running_query_handles.remove(&tab_id);
                     if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
                         tab.running = false;
                         match result {
@@ -1472,7 +2221,28 @@ impl DbClientApp {
                                 let bytes = crate::telemetry::estimate_rows_bytes(&rows);
                                 let row_count = rows.len();
                                 tab.payload_bytes = bytes;
-                                tab.rows = rows;
+                                tab.rows = rows.clone();
+                                let snap = ResultSnapshot {
+                                    sql: sql.clone(),
+                                    columns: tab.columns.clone(),
+                                    rows,
+                                    exec_ms: res.execution_ms,
+                                    payload_bytes: bytes,
+                                    error: None,
+                                    is_live: true,
+                                };
+                                if let Some(idx) = tab.result_history_idx {
+                                    if idx + 1 < tab.result_history.len() {
+                                        tab.result_history.truncate(idx + 1);
+                                    }
+                                }
+                                tab.result_history.push(snap);
+                                if tab.result_history.len() > 10 {
+                                    let excess = tab.result_history.len() - 10;
+                                    tab.result_history.drain(0..excess);
+                                }
+                                tab.result_history_idx = Some(tab.result_history.len() - 1);
+                                tab.active_result_tab = ResultTabTarget::Latest;
                                 crate::telemetry::push_query_log(
                                     &mut self.query_log,
                                     crate::telemetry::QueryLogEntry::now(
@@ -1659,12 +2429,20 @@ impl DbClientApp {
     }
 
     pub fn select_table(&mut self, table: &str) {
+        if !self.active_table.is_empty() {
+            self.hidden_columns_by_table
+                .insert(self.active_table.clone(), self.hidden_columns.clone());
+        }
         if let Some(info) = self.tables.iter().find(|t| t.name == table) {
             self.active_schema = info.schema.clone();
         }
         self.active_table = table.to_string();
         self.page = 1;
-        self.hidden_columns.clear();
+        self.hidden_columns = self
+            .hidden_columns_by_table
+            .get(table)
+            .cloned()
+            .unwrap_or_default();
         self.show_col_picker = false;
         self.editing_cell = None;
         self.selected_row_pk = None;
@@ -2066,6 +2844,86 @@ impl DbClientApp {
         }
     }
 
+    pub fn import_connections(&mut self, incoming: Vec<ConnectionConfig>) -> usize {
+        let mut added = 0usize;
+        let base_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        for mut cfg in incoming {
+            let duplicate = self.connections.iter().any(|existing| {
+                existing.kind == cfg.kind
+                    && existing.host.eq_ignore_ascii_case(&cfg.host)
+                    && existing.port == cfg.port
+                    && existing.database == cfg.database
+                    && existing.username == cfg.username
+            });
+            if duplicate {
+                continue;
+            }
+            cfg.id = format!("imp-{base_ts}-{added}");
+            self.connections.push(cfg);
+            added += 1;
+        }
+        if added > 0 && !self.demo_mode {
+            let _ = store::save_connections(&self.connections);
+        }
+        added
+    }
+
+    pub fn navigate_result_history(&mut self, back: bool) {
+        let tab = self.active_sql_tab_mut();
+        if tab.result_history.is_empty() {
+            return;
+        }
+        let cur = tab.result_history_idx.unwrap_or(tab.result_history.len() - 1);
+        let next = if back {
+            cur.saturating_sub(1)
+        } else {
+            (cur + 1).min(tab.result_history.len() - 1)
+        };
+        tab.result_history_idx = Some(next);
+        tab.active_result_tab = ResultTabTarget::Latest;
+        let snap = tab.result_history[next].clone();
+        tab.columns = snap.columns;
+        tab.rows = snap.rows;
+        tab.exec_ms = snap.exec_ms;
+        tab.payload_bytes = snap.payload_bytes;
+        tab.error = snap.error;
+        tab.is_live = snap.is_live;
+    }
+
+    pub fn pin_current_result(&mut self) {
+        let tab = self.active_sql_tab_mut();
+        if !tab.is_live {
+            return;
+        }
+        let label = format!("Pin {}", tab.pinned_results.len() + 1);
+        let snap = ResultSnapshot {
+            sql: tab.sql.clone(),
+            columns: tab.columns.clone(),
+            rows: tab.rows.clone(),
+            exec_ms: tab.exec_ms,
+            payload_bytes: tab.payload_bytes,
+            error: tab.error.clone(),
+            is_live: tab.is_live,
+        };
+        tab.pinned_results.push((label, snap));
+        tab.active_result_tab = ResultTabTarget::Pinned(tab.pinned_results.len() - 1);
+    }
+
+    pub fn unpin_result(&mut self, idx: usize) {
+        let tab = self.active_sql_tab_mut();
+        if idx < tab.pinned_results.len() {
+            tab.pinned_results.remove(idx);
+            tab.active_result_tab = match tab.active_result_tab {
+                ResultTabTarget::Pinned(cur) if cur == idx => ResultTabTarget::Latest,
+                ResultTabTarget::Pinned(cur) if cur > idx => ResultTabTarget::Pinned(cur - 1),
+                other => other,
+            };
+        }
+    }
+
     pub fn new_sql_tab(&mut self) {
         let id = self.next_sql_tab_id;
         self.next_sql_tab_id += 1;
@@ -2080,6 +2938,10 @@ impl DbClientApp {
             running: false,
             error: None,
             is_live: self.is_live_connection,
+            result_history: Vec::new(),
+            result_history_idx: None,
+            pinned_results: Vec::new(),
+            active_result_tab: ResultTabTarget::Latest,
         });
         self.active_sql_tab_id = id;
         self.mark_workspace_dirty();
@@ -2100,6 +2962,10 @@ impl DbClientApp {
             running: false,
             error: None,
             is_live: src.is_live,
+            result_history: src.result_history,
+            result_history_idx: src.result_history_idx,
+            pinned_results: Vec::new(),
+            active_result_tab: ResultTabTarget::Latest,
         });
         self.active_sql_tab_id = id;
         self.mark_workspace_dirty();
@@ -2184,8 +3050,52 @@ impl DbClientApp {
         self.sql_history.retain(|h| h.sql != compact);
         self.sql_history.insert(0, QueryHistoryItem { sql: compact });
         self.sql_history.truncate(25);
-        let serialized: Vec<String> = self.sql_history.iter().map(|h| h.sql.clone()).collect();
-        let _ = store::save_history(&serialized);
+        if !self.demo_mode {
+            let serialized: Vec<String> = self.sql_history.iter().map(|h| h.sql.clone()).collect();
+            let _ = store::save_history(&serialized);
+        }
+
+        if self.demo_mode {
+            let lower = sql_raw.to_ascii_lowercase();
+            let tbl = if lower.contains("customer") {
+                "customers"
+            } else if lower.contains("product") {
+                "products"
+            } else {
+                "orders"
+            };
+            let (cols, rows) = crate::mock::demo_table_data(tbl);
+            let bytes = crate::telemetry::estimate_rows_bytes(&rows);
+            let snap = ResultSnapshot {
+                sql: sql_raw,
+                columns: cols.clone(),
+                rows: rows.clone(),
+                exec_ms: 11,
+                payload_bytes: bytes,
+                error: None,
+                is_live: true,
+            };
+            if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.columns = cols;
+                tab.rows = rows;
+                tab.exec_ms = 11;
+                tab.payload_bytes = bytes;
+                tab.error = None;
+                tab.is_live = true;
+                tab.running = false;
+                if let Some(idx) = tab.result_history_idx {
+                    if idx + 1 < tab.result_history.len() {
+                        tab.result_history.truncate(idx + 1);
+                    }
+                }
+                tab.result_history.push(snap);
+                tab.result_history_idx = Some(tab.result_history.len() - 1);
+                tab.active_result_tab = ResultTabTarget::Latest;
+            }
+            self.sql_finish_flash.insert(tab_id, Instant::now());
+            self.show_toast("Demo mode: showing sample result rows", false);
+            return;
+        }
 
         if let Some(driver) = self.active_driver.clone()
             && self.is_live_connection
@@ -2197,7 +3107,10 @@ impl DbClientApp {
             let tx = self.event_tx.clone();
             let ctx = ctx.clone();
             let sql_log = sql_raw.clone();
-            self.runtime.spawn(async move {
+            if let Some(prev) = self.running_query_handles.remove(&tab_id) {
+                prev.abort();
+            }
+            let handle = self.runtime.spawn(async move {
                 let result = driver.query(&sql_raw).await;
                 let _ = tx.send(AsyncEvent::SqlExecuted {
                     tab_id,
@@ -2206,10 +3119,23 @@ impl DbClientApp {
                 });
                 ctx.request_repaint();
             });
+            self.running_query_handles
+                .insert(tab_id, handle.abort_handle());
             return;
         }
 
         self.show_toast(i18n::tr().toast_connect_first_sql, true);
+    }
+
+    /// Cancels an in-flight SQL query on the given tab by aborting its Tokio task handle.
+    pub fn cancel_sql_tab(&mut self, tab_id: u64) {
+        if let Some(handle) = self.running_query_handles.remove(&tab_id) {
+            handle.abort();
+        }
+        if let Some(tab) = self.sql_tabs.iter_mut().find(|t| t.id == tab_id) {
+            tab.running = false;
+        }
+        self.show_toast("Query cancelled", false);
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &Context) {
@@ -2237,8 +3163,20 @@ impl DbClientApp {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::R))
         }) {
             if self.is_live_connection && !self.active_table.is_empty() {
+                let key = (self.active_schema.clone(), self.active_table.clone());
+                self.structure_cache.remove(&key);
+                self.structure_loading.remove(&key);
                 self.pending_page_reload = true;
                 self.show_toast(i18n::refreshing_table_toast(&self.active_table), false);
+            }
+        } else if ctx.input_mut(|i| {
+            i.consume_shortcut(&KeyboardShortcut::new(
+                Modifiers::COMMAND | Modifiers::SHIFT,
+                egui::Key::F,
+            ))
+        }) {
+            if self.is_live_connection {
+                self.show_global_search_modal = true;
             }
         } else if ctx.input_mut(|i| {
             i.consume_shortcut(&KeyboardShortcut::new(
@@ -2251,8 +3189,7 @@ impl DbClientApp {
             i.consume_shortcut(&KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::P))
         }) {
             if self.is_live_connection {
-                self.set_screen(Screen::DataGrid);
-                self.focus_table_search = true;
+                self.toggle_palette();
             }
         }
     }
@@ -2287,6 +3224,70 @@ fn matches_filter(cols: &[ColumnInfo], row: &[String], filter: &FilterChip) -> b
             .any(|v| raw.eq_ignore_ascii_case(v)),
         FilterOp::IsNull => raw.eq_ignore_ascii_case("NULL"),
         FilterOp::IsNotNull => !raw.eq_ignore_ascii_case("NULL"),
+    }
+}
+
+fn pick_native_sqlite_file() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "POSIX path of (choose file with prompt \"Select SQLite database file\")",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(out) = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Select SQLite database file",
+                "--file-filter=SQLite databases | *.db *.sqlite *.sqlite3",
+                "--file-filter=All files | *",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        if let Ok(out) = std::process::Command::new("kdialog")
+            .args([
+                "--getopenfilename",
+                ".",
+                "*.db *.sqlite *.sqlite3|SQLite databases",
+            ])
+            .output()
+            && out.status.success()
+        {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        None
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.OpenFileDialog; $f.Filter = 'SQLite (*.db;*.sqlite;*.sqlite3)|*.db;*.sqlite;*.sqlite3|All files (*.*)|*.*'; if ($f.ShowDialog() -eq 'OK') { Write-Output $f.FileName }";
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() { None } else { Some(s) }
     }
 }
 
@@ -2399,6 +3400,10 @@ pub fn hydrate_session_from_workspace(ws: &store::WorkspaceSnapshot) -> Connecti
             running: false,
             error: None,
             is_live: false,
+            result_history: Vec::new(),
+            result_history_idx: None,
+            pinned_results: Vec::new(),
+            active_result_tab: ResultTabTarget::Latest,
         })
         .collect();
 
@@ -2414,6 +3419,10 @@ pub fn hydrate_session_from_workspace(ws: &store::WorkspaceSnapshot) -> Connecti
             running: false,
             error: None,
             is_live: false,
+            result_history: Vec::new(),
+            result_history_idx: None,
+            pinned_results: Vec::new(),
+            active_result_tab: ResultTabTarget::Latest,
         });
     }
 
@@ -2579,8 +3588,17 @@ impl App for DbClientApp {
         }
 
         // Destructive SQL confirmation guard modal
+        let is_prod = self
+            .active_connection()
+            .is_some_and(|c| c.environment.is_read_only());
         if let Some((sql, reason)) = self.pending_dangerous_sql.clone()
-            && let Some(confirmed) = ui::fx::show_destructive_sql_modal(&ctx, &sql, &reason)
+            && let Some(confirmed) = ui::fx::show_destructive_sql_modal(
+                &ctx,
+                &sql,
+                &reason,
+                is_prod,
+                &mut self.danger_modal_prod_ack,
+            )
         {
             self.pending_dangerous_sql = None;
             if confirmed {
@@ -2603,6 +3621,16 @@ impl App for DbClientApp {
             if confirmed {
                 self.delete_saved_connection(&conn_id);
             }
+        }
+
+        // Live Process List / Active Sessions modal
+        if self.show_process_list_modal {
+            ui::fx::show_process_list_modal(self, &ctx);
+        }
+
+        // Global Cross-Table Data Search modal (Cmd+Shift+F)
+        if self.show_global_search_modal {
+            ui::fx::show_global_search_modal(self, &ctx);
         }
 
         // Uncommitted staging changes confirmation modal before disconnect/switch
@@ -2706,11 +3734,11 @@ mod tests {
     #[test]
     fn filter_handles_numeric_and_text_comparisons() {
         let cols = vec![
-            ColumnInfo { name: "id".into(), data_type: "integer".into(), is_primary_key: true, is_numeric: true },
-            ColumnInfo { name: "customer".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false },
-            ColumnInfo { name: "status".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false },
-            ColumnInfo { name: "total".into(), data_type: "numeric".into(), is_primary_key: false, is_numeric: true },
-            ColumnInfo { name: "created_at".into(), data_type: "timestamptz".into(), is_primary_key: false, is_numeric: false },
+            ColumnInfo { name: "id".into(), data_type: "integer".into(), is_primary_key: true, is_numeric: true, ..Default::default() },
+            ColumnInfo { name: "customer".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false, ..Default::default() },
+            ColumnInfo { name: "status".into(), data_type: "text".into(), is_primary_key: false, is_numeric: false, ..Default::default() },
+            ColumnInfo { name: "total".into(), data_type: "numeric".into(), is_primary_key: false, is_numeric: true, ..Default::default() },
+            ColumnInfo { name: "created_at".into(), data_type: "timestamptz".into(), is_primary_key: false, is_numeric: false, ..Default::default() },
         ];
         let row = vec![
             "1040".into(),

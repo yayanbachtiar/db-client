@@ -3,7 +3,7 @@ use egui::{
 };
 use egui_extras::{Column, TableBuilder};
 
-use crate::app::{DbClientApp, GridViewMode, Screen};
+use crate::app::{DbClientApp, GridViewMode, Screen, StructureSubTab};
 use crate::i18n;
 use crate::mock::{FilterChip, FilterOp, PendingEdit};
 use crate::theme::{
@@ -717,11 +717,34 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
         }
     }
 
-    // Right-side Cell Detail Inspector panel (JSON pretty-print + multi-line editor)
+    // Right-side Whole-Row Inspector panel (all fields + field search + batch Apply)
     if app.show_inspector && app.is_live_connection {
         let can_edit = app.can_edit_active_table();
+        let active_pk = app
+            .selected_row_pk
+            .clone()
+            .or_else(|| app.inspected_cell.as_ref().map(|(pk, _, _)| pk.clone()));
+        let active_cols_snap = app.active_columns();
+        let patched_rows_snap = app.patched_live_rows();
+        let current_row = active_pk
+            .as_deref()
+            .and_then(|pk| patched_rows_snap.iter().find(|(rpk, _)| rpk == pk).cloned());
+
+        // Reset drafts whenever the selected row changes.
+        if app.inspector_draft_pk != active_pk {
+            app.inspector_draft_pk = active_pk.clone();
+            app.inspector_row_drafts.clear();
+            if let Some((_, ref rvals)) = current_row {
+                for (i, col) in active_cols_snap.iter().enumerate() {
+                    if let Some(v) = rvals.get(i) {
+                        app.inspector_row_drafts.insert(col.name.clone(), v.clone());
+                    }
+                }
+            }
+        }
+
         egui::Panel::right("cell_inspector")
-            .exact_size(288.0)
+            .exact_size(340.0)
             .resizable(true)
             .frame(
                 egui::Frame::NONE
@@ -732,138 +755,396 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(t.cell_inspector)
+                        RichText::new("Row Inspector")
                             .font(font_sans_semibold(13.0))
                             .color(p.text),
                     );
+                    if let Some(ref pk) = active_pk {
+                        fx::draw_value_pill(
+                            ui,
+                            &format!("PK: {pk}"),
+                            p.badge_staging_bg,
+                            p.badge_staging_fg,
+                        );
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if link_button(ui, "×").clicked() {
                             app.show_inspector = false;
                         }
                     });
                 });
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
-                if let Some((pk, col, val)) = app.inspected_cell.clone() {
+                if let (Some(pk), Some((_, orig_vals))) = (active_pk.clone(), current_row) {
+                    // Field search filter bar
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut app.inspector_field_search)
+                                .hint_text("Search field...")
+                                .font(font_mono(font::SMALL))
+                                .desired_width((ui.available_width() - 32.0).max(120.0))
+                                .min_size(Vec2::new(0.0, control_h_sm())),
+                        );
+                        if !app.inspector_field_search.is_empty() && link_button(ui, "×").clicked()
+                        {
+                            app.inspector_field_search.clear();
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let q = app.inspector_field_search.trim().to_ascii_lowercase();
+                    let matching_cols: Vec<(usize, crate::driver::ColumnInfo)> = active_cols_snap
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            q.is_empty()
+                                || c.name.to_ascii_lowercase().contains(&q)
+                                || c.data_type.to_ascii_lowercase().contains(&q)
+                        })
+                        .map(|(i, c)| (i, c.clone()))
+                        .collect();
+
                     ui.label(
-                        RichText::new(format!("{col}  (PK: {pk})"))
-                            .font(font_mono_medium(11.5))
-                            .color(p.secondary),
+                        RichText::new(format!(
+                            "Showing {} / {} fields",
+                            matching_cols.len(),
+                            active_cols_snap.len()
+                        ))
+                        .font(font_sans_medium(10.5))
+                        .color(p.muted),
                     );
-                    if let Some(col_idx) = app.active_columns().iter().position(|c| c.name == col) {
-                        let raw_rows: Vec<Vec<String>> = app
-                            .patched_live_rows()
-                            .into_iter()
-                            .map(|(_, r)| r)
-                            .collect();
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(fx::compute_column_stats(&raw_rows, col_idx))
-                                .font(font_mono(10.5))
-                                .color(p.muted),
-                        );
-                    }
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
-                    let mask_rule = app.effective_mask_rule(&col).cloned();
-                    let is_col_masked = mask_rule.is_some();
-                    let mut draft = if let Some(rule) = &mask_rule {
-                        crate::masking::mask_value(&val, rule.strategy)
-                    } else {
-                        val.clone()
-                    };
-                    if let Some(rule) = &mask_rule {
-                        ui.label(
-                            RichText::new(format!(
-                                "Masked by rule '{}' ({})",
-                                rule.pattern,
-                                rule.strategy.label()
-                            ))
-                            .font(font_sans_medium(10.5))
-                            .color(p.badge_staging_fg),
-                        );
-                    }
-                    let is_json = !is_col_masked
-                        && serde_json::from_str::<serde_json::Value>(&draft).ok().is_some();
-                    if is_json
-                        && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&draft)
-                        && (draft.trim_start().starts_with('{')
-                            || draft.trim_start().starts_with('['))
-                    {
-                        ui.label(
-                            RichText::new(t.json_pretty_detected)
-                                .font(font_sans_medium(10.5))
-                                .color(p.badge_local_fg),
-                        );
-                        draft = serde_json::to_string_pretty(&parsed).unwrap_or(draft);
-                    }
+                    let mut dirty_count = 0usize;
+                    let mut staged_changes: Vec<(String, String)> = Vec::new();
+                    let mut copied_toast: Option<String> = None;
+                    let inspector_db_kind = app
+                        .active_connection()
+                        .map(|c| c.kind)
+                        .unwrap_or(crate::driver::DbKind::Postgres);
+                    let footer_reserve = 82.0;
 
                     egui::ScrollArea::vertical()
-                        .max_height((ui.available_height() - 56.0).max(120.0))
+                        .id_salt("row_inspector_fields")
+                        .max_height((ui.available_height() - footer_reserve).max(140.0))
                         .show(ui, |ui| {
-                            if is_col_masked {
-                                ui.add_enabled(
-                                    false,
-                                    TextEdit::multiline(&mut draft)
-                                        .font(font_mono(11.5))
-                                        .desired_rows(12)
-                                        .desired_width(f32::INFINITY),
+                            if matching_cols.is_empty() {
+                                ui.label(
+                                    RichText::new("No matching fields.")
+                                        .font(font_sans_medium(font::SMALL))
+                                        .color(p.muted),
                                 );
-                            } else {
-                                let resp = ui.add(
-                                    TextEdit::multiline(&mut draft)
-                                        .font(font_mono(11.5))
-                                        .desired_rows(12)
-                                        .desired_width(f32::INFINITY),
-                                );
-                                if resp.changed() {
-                                    app.inspected_cell =
-                                        Some((pk.clone(), col.clone(), draft.clone()));
+                            }
+                            for (col_idx, col) in &matching_cols {
+                                let orig = orig_vals
+                                    .get(*col_idx)
+                                    .map(|s| s.as_str())
+                                    .unwrap_or("");
+                                let mask_rule = app.effective_mask_rule(&col.name).cloned();
+                                let is_col_masked = mask_rule.is_some();
+
+                                let draft = app
+                                    .inspector_row_drafts
+                                    .entry(col.name.clone())
+                                    .or_insert_with(|| orig.to_string());
+                                let is_dirty = !is_col_masked && draft.as_str() != orig;
+                                if is_dirty {
+                                    dirty_count += 1;
+                                    staged_changes.push((col.name.clone(), draft.clone()));
                                 }
+
+                                let card_bg = if is_dirty {
+                                    p.pending_cell
+                                } else {
+                                    p.bg
+                                };
+                                egui::Frame::NONE
+                                    .fill(card_bg)
+                                    .stroke(Stroke::new(stroke::THIN, p.border_subtle))
+                                    .corner_radius(CornerRadius::same(if neo { 0 } else { 5 }))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&col.name)
+                                                    .font(font_mono_medium(11.5))
+                                                    .color(p.text),
+                                            );
+                                            if col.is_primary_key {
+                                                fx::draw_value_pill(
+                                                    ui,
+                                                    "PK",
+                                                    p.badge_staging_bg,
+                                                    p.badge_staging_fg,
+                                                );
+                                            }
+                                            if is_col_masked {
+                                                fx::draw_value_pill(
+                                                    ui,
+                                                    "MASK",
+                                                    p.badge_staging_bg,
+                                                    p.badge_staging_fg,
+                                                );
+                                            }
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if link_button(ui, t.copy).clicked() {
+                                                        let to_copy =
+                                                            if let Some(ref rule) = mask_rule
+                                                                && app.mask_exports
+                                                            {
+                                                                crate::masking::mask_value(
+                                                                    orig,
+                                                                    rule.strategy,
+                                                                )
+                                                            } else {
+                                                                draft.clone()
+                                                            };
+                                                        ctx.copy_text(to_copy);
+                                                        let sfx = if is_col_masked
+                                                            && app.mask_exports
+                                                        {
+                                                            t.masked_suffix
+                                                        } else {
+                                                            ""
+                                                        };
+                                                        copied_toast = Some(format!(
+                                                            "{}{sfx}",
+                                                            t.value_copied_toast
+                                                        ));
+                                                    }
+                                                    ui.label(
+                                                        RichText::new(&col.data_type)
+                                                            .font(font_mono(10.0))
+                                                            .color(p.muted),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        ui.add_space(4.0);
+                                        if let Some(ref rule) = mask_rule {
+                                            let mut masked_display =
+                                                crate::masking::mask_value(orig, rule.strategy);
+                                            ui.add_enabled(
+                                                false,
+                                                TextEdit::singleline(&mut masked_display)
+                                                    .font(font_mono(11.5))
+                                                    .desired_width(f32::INFINITY),
+                                            );
+                                        } else {
+                                            let db_kind = inspector_db_kind;
+                                            let is_bool = crate::driver::is_boolean_type(
+                                                db_kind,
+                                                &col.data_type,
+                                            );
+                                            let is_json_col = col
+                                                .data_type
+                                                .to_ascii_lowercase()
+                                                .contains("json");
+
+                                            if is_bool {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    let cur = draft.trim().to_ascii_lowercase();
+                                                    let is_true = matches!(cur.as_str(), "true" | "t" | "1");
+                                                    let is_false = matches!(cur.as_str(), "false" | "f" | "0");
+                                                    let true_lbl = if is_true { "● true" } else { "true" };
+                                                    let false_lbl = if is_false { "● false" } else { "false" };
+                                                    if secondary_button_sized(ui, true_lbl, 64.0, control_h_sm()).clicked() {
+                                                        *draft = "true".to_string();
+                                                    }
+                                                    if secondary_button_sized(ui, false_lbl, 64.0, control_h_sm()).clicked() {
+                                                        *draft = "false".to_string();
+                                                    }
+                                                    if col.is_nullable
+                                                        && link_button(ui, "NULL").clicked()
+                                                    {
+                                                        *draft = "NULL".to_string();
+                                                    }
+                                                });
+                                            } else if !col.enum_values.is_empty() {
+                                                egui::ComboBox::from_id_salt((
+                                                    "inspector_enum",
+                                                    &col.name,
+                                                ))
+                                                .selected_text(draft.as_str())
+                                                .width(ui.available_width().max(120.0))
+                                                .show_ui(ui, |ui| {
+                                                    if col.is_nullable {
+                                                        ui.selectable_value(
+                                                            draft,
+                                                            "NULL".to_string(),
+                                                            "NULL",
+                                                        );
+                                                    }
+                                                    for ev in &col.enum_values {
+                                                        ui.selectable_value(
+                                                            draft,
+                                                            ev.clone(),
+                                                            ev.as_str(),
+                                                        );
+                                                    }
+                                                });
+                                            } else {
+                                                let is_long_or_json = is_json_col
+                                                    || orig.len() > 64
+                                                    || orig.contains('\n')
+                                                    || orig.trim_start().starts_with('{')
+                                                    || orig.trim_start().starts_with('[');
+                                                if is_long_or_json {
+                                                    let mut disp = draft.clone();
+                                                    if ui
+                                                        .add(
+                                                            TextEdit::multiline(&mut disp)
+                                                                .font(font_mono(11.5))
+                                                                .desired_rows(3)
+                                                                .desired_width(f32::INFINITY),
+                                                        )
+                                                        .changed()
+                                                    {
+                                                        *draft = disp;
+                                                    }
+                                                    if is_json_col
+                                                        && !draft.trim().eq_ignore_ascii_case("NULL")
+                                                    {
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            match serde_json::from_str::<
+                                                                serde_json::Value,
+                                                            >(
+                                                                draft.trim()
+                                                            ) {
+                                                                Ok(parsed) => {
+                                                                    ui.label(
+                                                                        RichText::new("● Valid JSON")
+                                                                            .font(font_sans_medium(
+                                                                                10.0,
+                                                                            ))
+                                                                            .color(
+                                                                                p.badge_local_fg,
+                                                                            ),
+                                                                    );
+                                                                    if link_button(ui, "Pretty")
+                                                                        .clicked()
+                                                                        && let Ok(pretty) =
+                                                                            serde_json::to_string_pretty(
+                                                                                &parsed,
+                                                                            )
+                                                                    {
+                                                                        *draft = pretty;
+                                                                    }
+                                                                }
+                                                                Err(_) => {
+                                                                    ui.label(
+                                                                        RichText::new(
+                                                                            "● Invalid JSON",
+                                                                        )
+                                                                        .font(font_sans_medium(
+                                                                            10.0,
+                                                                        ))
+                                                                        .color(Color32::from_rgb(
+                                                                            0x9b, 0x1c, 0x1c,
+                                                                        )),
+                                                                    );
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                } else {
+                                                    ui.add(
+                                                        TextEdit::singleline(draft)
+                                                            .font(font_mono(11.5))
+                                                            .desired_width(f32::INFINITY),
+                                                    );
+                                                }
+                                                if col.is_nullable || col.default_value.is_some() {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                                        if col.is_nullable
+                                                            && !draft
+                                                                .trim()
+                                                                .eq_ignore_ascii_case("NULL")
+                                                            && link_button(ui, "Set NULL").clicked()
+                                                        {
+                                                            *draft = "NULL".to_string();
+                                                        }
+                                                        if let Some(ref def) = col.default_value
+                                                            && link_button(ui, "Use Default")
+                                                                .on_hover_text(def)
+                                                                .clicked()
+                                                        {
+                                                            *draft = def.clone();
+                                                        }
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    });
+                                ui.add_space(5.0);
                             }
                         });
 
-                    ui.add_space(10.0);
+                    if let Some(msg) = copied_toast {
+                        app.show_toast(msg, false);
+                    }
+                    ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if secondary_button(ui, t.copy).clicked() {
-                            let to_copy = if is_col_masked && app.mask_exports {
-                                draft.clone()
-                            } else {
-                                val.clone()
-                            };
-                            ctx.copy_text(to_copy);
-                            let suffix = if is_col_masked && app.mask_exports {
+                        let apply_lbl = if dirty_count > 0 {
+                            format!("Apply ({dirty_count})")
+                        } else {
+                            t.apply.to_string()
+                        };
+                        if can_edit
+                            && dirty_count > 0
+                            && primary_button(ui, &apply_lbl).clicked()
+                        {
+                            for (c, v) in &staged_changes {
+                                app.stage_edit(&pk, c, v);
+                            }
+                            app.show_toast(
+                                format!("Staged {} field change(s) on row {pk}", staged_changes.len()),
+                                false,
+                            );
+                        }
+                        if dirty_count > 0 && secondary_button(ui, "Reset").clicked() {
+                            app.inspector_row_drafts.clear();
+                            for (i, col) in active_cols_snap.iter().enumerate() {
+                                if let Some(v) = orig_vals.get(i) {
+                                    app.inspector_row_drafts.insert(col.name.clone(), v.clone());
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if link_button(ui, "Copy Row JSON").clicked() {
+                            let mut obj = serde_json::Map::new();
+                            for (i, col) in active_cols_snap.iter().enumerate() {
+                                let raw = orig_vals.get(i).map(|s| s.as_str()).unwrap_or("");
+                                let val_str = app.mask_export_cell(&col.name, raw);
+                                obj.insert(
+                                    col.name.clone(),
+                                    if val_str.eq_ignore_ascii_case("NULL") {
+                                        serde_json::Value::Null
+                                    } else {
+                                        serde_json::Value::String(val_str)
+                                    },
+                                );
+                            }
+                            let json_str =
+                                serde_json::to_string_pretty(&serde_json::Value::Object(obj))
+                                    .unwrap_or_default();
+                            ctx.copy_text(json_str);
+                            let sfx = if app.exports_masked() {
                                 t.masked_suffix
                             } else {
                                 ""
                             };
-                            app.show_toast(format!("{}{suffix}", t.value_copied_toast), false);
-                        }
-                        if can_edit && !is_col_masked && primary_button(ui, t.apply).clicked() {
-                            app.stage_edit(&pk, &col, &draft);
-                            app.show_toast(i18n::staged_column_toast(&col), false);
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        if link_button(ui, "UPDATE SQL").clicked() {
-                            let pk_col = app
-                                .active_columns()
-                                .iter()
-                                .find(|c| c.is_primary_key)
-                                .map(|c| c.name.clone())
-                                .unwrap_or_else(|| "id".into());
-                            let val_esc = draft.replace('\'', "''");
-                            let sql = format!(
-                                "UPDATE {} SET {col} = '{val_esc}' WHERE {pk_col} = {pk};",
-                                app.active_table
-                            );
-                            ctx.copy_text(sql);
-                            app.show_toast(t.update_sql_copied, false);
+                            app.show_toast(format!("Row JSON copied{sfx}"), false);
                         }
                         if link_button(ui, "DELETE SQL").clicked() {
-                            let pk_col = app
-                                .active_columns()
+                            let pk_col = active_cols_snap
                                 .iter()
                                 .find(|c| c.is_primary_key)
                                 .map(|c| c.name.clone())
@@ -878,7 +1159,7 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                     });
                 } else {
                     ui.label(
-                        RichText::new(t.inspector_empty)
+                        RichText::new("Select any row in the grid to inspect all fields.")
                             .font(font_sans_medium(12.0))
                             .color(p.muted),
                     );
@@ -1362,6 +1643,60 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                     );
                                 }
 
+                                let views_resp = secondary_button(ui, "Views")
+                                    .on_hover_text("Saved table views (filters, sort, hidden columns)");
+                                draw_chevron_down(
+                                    ui.painter(),
+                                    egui::pos2(
+                                        views_resp.rect.right() - 11.0,
+                                        views_resp.rect.center().y,
+                                    ),
+                                    p.text,
+                                );
+                                egui::Popup::menu(&views_resp).show(|ui| {
+                                    ui.set_min_width(220.0);
+                                    let active_tbl = app.active_table.clone();
+                                    let active_conn = app.active_connection_id.clone();
+                                    let table_views: Vec<_> = app
+                                        .saved_views
+                                        .iter()
+                                        .filter(|v| v.connection_id == active_conn && v.table == active_tbl)
+                                        .cloned()
+                                        .collect();
+                                    if table_views.is_empty() {
+                                        ui.label(
+                                            RichText::new("No saved views yet.")
+                                                .font(font_sans_medium(font::SMALL))
+                                                .color(p.muted),
+                                        );
+                                    } else {
+                                        for view in table_views {
+                                            ui.horizontal(|ui| {
+                                                if ui.button(&view.name).clicked() {
+                                                    app.apply_table_view(&view);
+                                                    ui.close();
+                                                }
+                                                if link_button(ui, "×").clicked() {
+                                                    app.delete_table_view(&view.id);
+                                                }
+                                            });
+                                        }
+                                    }
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            TextEdit::singleline(&mut app.new_view_name)
+                                                .hint_text("View name...")
+                                                .font(font_mono(font::SMALL))
+                                                .desired_width(130.0),
+                                        );
+                                        if secondary_button(ui, "Save").clicked() {
+                                            app.save_current_table_view();
+                                            ui.close();
+                                        }
+                                    });
+                                });
+
                                 let col_lbl = if app.show_col_picker {
                                     t.columns_active
                                 } else {
@@ -1632,9 +1967,49 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                 return;
             }
 
-            // Structure View (Schema Inspector)
+            // Structure View (Schema Inspector: Columns | Indexes | Foreign Keys | DDL)
             if app.grid_view_mode == GridViewMode::Structure {
-                let cols = &active_cols;
+                app.ensure_structure_loaded(&ctx);
+                let db_kind = app
+                    .active_connection()
+                    .map(|c| c.kind)
+                    .unwrap_or(crate::driver::DbKind::Postgres);
+                let struct_key = (app.active_schema.clone(), app.active_table.clone());
+                let is_struct_loading = app.structure_loading.contains(&struct_key);
+                let struct_err = app.structure_error.clone();
+                let structure_opt = app.active_structure().cloned();
+                let cols: Vec<crate::driver::ColumnInfo> = structure_opt
+                    .as_ref()
+                    .map(|s| s.columns.clone())
+                    .unwrap_or_else(|| active_cols.clone());
+                let ddl_text = if let Some(ref st) = structure_opt {
+                    fx::generate_structure_ddl(db_kind, st)
+                } else {
+                    let fallback = crate::driver::TableStructure {
+                        schema: app.active_schema.clone(),
+                        table: app.active_table.clone(),
+                        kind: crate::driver::TableKind::Table,
+                        columns: cols.clone(),
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
+                        checks: Vec::new(),
+                        raw_ddl: None,
+                    };
+                    fx::generate_structure_ddl(db_kind, &fallback)
+                };
+                let fk_cols: std::collections::HashSet<String> = structure_opt
+                    .as_ref()
+                    .map(|s| {
+                        s.foreign_keys
+                            .iter()
+                            .flat_map(|fk| fk.columns.iter().cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let composite_pk = cols.iter().filter(|c| c.is_primary_key).count() > 1;
+                let mut jump_to_table: Option<(String, String)> = None;
+                let mut open_ddl_in_sql = false;
+
                 egui::Frame::NONE
                     .fill(p.bg)
                     .inner_margin(Margin::symmetric(16, 12))
@@ -1649,99 +2024,652 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                 .font(font_sans_semibold(13.5))
                                 .color(p.text),
                             );
+                            if let Some(ref st) = structure_opt {
+                                fx::draw_value_pill(
+                                    ui,
+                                    st.kind.label(),
+                                    p.panel,
+                                    p.secondary,
+                                );
+                            }
+                            if is_struct_loading {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("Loading metadata…")
+                                        .font(font_sans_medium(font::SMALL))
+                                        .color(p.muted),
+                                );
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if secondary_button(ui, t.copy_create_ddl).clicked() {
-                                    let ddl = fx::generate_create_table_ddl(
-                                        &app.active_schema,
-                                        &app.active_table,
-                                        cols,
-                                    );
-                                    ctx.copy_text(ddl);
+                                    ctx.copy_text(ddl_text.clone());
                                     app.show_toast(t.create_ddl_copied, false);
+                                }
+                                if secondary_button(ui, "Refresh").clicked() {
+                                    app.refresh_active_structure(&ctx);
                                 }
                             });
                         });
-                        ui.add_space(10.0);
-                        TableBuilder::new(ui)
-                            .striped(false)
-                            .resizable(true)
-                            .column(Column::initial(48.0).at_least(40.0))
-                            .column(Column::initial(220.0).at_least(120.0))
-                            .column(Column::initial(180.0).at_least(110.0))
-                            .column(Column::initial(90.0).at_least(70.0))
-                            .column(Column::remainder().at_least(90.0))
-                            .header(row_h(), |mut header| {
-                                for label in [
-                                    "#",
-                                    t.col_column,
-                                    t.col_data_type,
-                                    t.col_key,
-                                    t.col_numeric,
-                                ] {
-                                    header.col(|ui| {
-                                        let r = ui.max_rect();
-                                        ui.painter().rect_filled(r, CornerRadius::ZERO, p.panel);
-                                        ui.label(
-                                            RichText::new(label)
-                                                .font(font_sans_semibold(font::MONO))
-                                                .color(p.text),
-                                        );
-                                        ui.painter().hline(
-                                            r.x_range(),
-                                            r.bottom(),
-                                            Stroke::new(bw, p.border),
-                                        );
-                                    });
+                        if let Some(err) = struct_err {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("Metadata warning: {err}"))
+                                    .font(font_sans_medium(font::SMALL))
+                                    .color(Color32::from_rgb(0xb4, 0x53, 0x09)),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        let idx_count = structure_opt.as_ref().map(|s| s.indexes.len()).unwrap_or(0);
+                        let fk_count = structure_opt
+                            .as_ref()
+                            .map(|s| s.foreign_keys.len())
+                            .unwrap_or(0);
+                        let sub_tabs = [
+                            (StructureSubTab::Columns, format!("Columns ({})", cols.len())),
+                            (StructureSubTab::Indexes, format!("Indexes ({idx_count})")),
+                            (
+                                StructureSubTab::ForeignKeys,
+                                format!("Foreign Keys ({fk_count})"),
+                            ),
+                            (StructureSubTab::Ddl, "DDL".to_string()),
+                        ];
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (tab, label) in sub_tabs {
+                                let active = app.structure_sub_tab == tab;
+                                let (fill, fg, bdr) = if active {
+                                    (p.badge_local_bg, p.badge_local_fg, p.accent)
+                                } else {
+                                    (p.panel, p.secondary, p.border)
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(label)
+                                        .font(font_sans_semibold(font::SMALL))
+                                        .color(fg),
+                                )
+                                .fill(fill)
+                                .stroke(Stroke::new(stroke::THIN, bdr))
+                                .corner_radius(CornerRadius::same(if neo { 0 } else { 5 }));
+                                if ui.add(btn).clicked() {
+                                    app.structure_sub_tab = tab;
                                 }
-                            })
-                            .body(|body| {
-                                body.rows(row_h(), cols.len(), |mut row| {
-                                    let idx = row.index();
-                                    let col = &cols[idx];
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new((idx + 1).to_string())
-                                                .font(font_mono(11.5))
-                                                .color(p.muted),
-                                        );
+                            }
+                        });
+                        ui.add_space(10.0);
+
+                        match app.structure_sub_tab {
+                            StructureSubTab::Columns => {
+                                TableBuilder::new(ui)
+                                    .id_salt("structure_cols_table")
+                                    .striped(false)
+                                    .resizable(true)
+                                    .column(Column::initial(42.0).at_least(36.0))
+                                    .column(Column::initial(180.0).at_least(110.0))
+                                    .column(Column::initial(150.0).at_least(100.0))
+                                    .column(Column::initial(72.0).at_least(60.0))
+                                    .column(Column::initial(160.0).at_least(90.0))
+                                    .column(Column::initial(96.0).at_least(76.0))
+                                    .column(Column::remainder().at_least(100.0))
+                                    .header(row_h(), |mut header| {
+                                        for label in [
+                                            "#",
+                                            t.col_column,
+                                            t.col_data_type,
+                                            "Null",
+                                            "Default",
+                                            t.col_key,
+                                            "Comment",
+                                        ] {
+                                            header.col(|ui| {
+                                                let r = ui.max_rect();
+                                                ui.painter()
+                                                    .rect_filled(r, CornerRadius::ZERO, p.panel);
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .font(font_sans_semibold(font::MONO))
+                                                        .color(p.text),
+                                                );
+                                                ui.painter().hline(
+                                                    r.x_range(),
+                                                    r.bottom(),
+                                                    Stroke::new(bw, p.border),
+                                                );
+                                            });
+                                        }
+                                    })
+                                    .body(|body| {
+                                        body.rows(row_h(), cols.len(), |mut row| {
+                                            let idx = row.index();
+                                            let col = &cols[idx];
+                                            row.col(|ui| {
+                                                ui.label(
+                                                    RichText::new((idx + 1).to_string())
+                                                        .font(font_mono(11.5))
+                                                        .color(p.muted),
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                ui.label(
+                                                    RichText::new(&col.name)
+                                                        .font(font_mono_medium(12.5))
+                                                        .color(p.text),
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                ui.label(
+                                                    RichText::new(&col.data_type)
+                                                        .font(font_mono(12.0))
+                                                        .color(p.secondary),
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                let (lbl, bg, fg) = if col.is_nullable {
+                                                    ("YES", p.panel, p.muted)
+                                                } else {
+                                                    ("NO", p.badge_local_bg, p.badge_local_fg)
+                                                };
+                                                fx::draw_value_pill(ui, lbl, bg, fg);
+                                            });
+                                            row.col(|ui| {
+                                                if let Some(ref def) = col.default_value {
+                                                    ui.label(
+                                                        RichText::new(def)
+                                                            .font(font_mono(11.5))
+                                                            .color(p.secondary),
+                                                    );
+                                                } else {
+                                                    ui.label(RichText::new("—").color(p.muted));
+                                                }
+                                            });
+                                            row.col(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                                    if col.is_primary_key {
+                                                        let lbl = if composite_pk {
+                                                            match col.pk_position {
+                                                                Some(pos) => format!("PK #{pos}"),
+                                                                None => "PK".to_string(),
+                                                            }
+                                                        } else {
+                                                            "PK".to_string()
+                                                        };
+                                                        fx::draw_value_pill(
+                                                            ui,
+                                                            &lbl,
+                                                            p.badge_staging_bg,
+                                                            p.badge_staging_fg,
+                                                        );
+                                                    }
+                                                    if fk_cols.contains(&col.name) {
+                                                        fx::draw_value_pill(
+                                                            ui,
+                                                            "FK",
+                                                            p.badge_local_bg,
+                                                            p.badge_local_fg,
+                                                        );
+                                                    }
+                                                    if !col.is_primary_key
+                                                        && !fk_cols.contains(&col.name)
+                                                    {
+                                                        ui.label(RichText::new("—").color(p.muted));
+                                                    }
+                                                });
+                                            });
+                                            row.col(|ui| {
+                                                if let Some(ref cmt) = col.comment {
+                                                    ui.label(
+                                                        RichText::new(cmt)
+                                                            .font(font_sans_medium(font::SMALL))
+                                                            .color(p.secondary),
+                                                    );
+                                                } else if !col.enum_values.is_empty() {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "enum: {}",
+                                                            col.enum_values.join(", ")
+                                                        ))
+                                                        .font(font_mono(11.0))
+                                                        .color(p.muted),
+                                                    );
+                                                } else {
+                                                    ui.label(RichText::new("—").color(p.muted));
+                                                }
+                                            });
+                                        });
                                     });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(&col.name)
-                                                .font(font_mono_medium(12.5))
-                                                .color(p.text),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            RichText::new(&col.data_type)
-                                                .font(font_mono(12.0))
-                                                .color(p.secondary),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        if col.is_primary_key {
-                                            fx::draw_value_pill(
-                                                ui,
-                                                "PK",
-                                                p.badge_staging_bg,
-                                                p.badge_staging_fg,
-                                            );
-                                        } else {
-                                            ui.label(RichText::new("—").color(p.muted));
+                            }
+                            StructureSubTab::Indexes => {
+                                let can_ddl = app.can_edit_active_table();
+                                let mut create_sql_to_run: Option<(String, String)> = None;
+                                let mut drop_sql_to_run: Option<(String, String)> = None;
+
+                                ui.horizontal(|ui| {
+                                    let toggle_lbl = if app.show_add_index {
+                                        "Cancel"
+                                    } else {
+                                        "+ Add Index"
+                                    };
+                                    ui.add_enabled_ui(can_ddl, |ui| {
+                                        if secondary_button(ui, toggle_lbl).clicked() {
+                                            app.show_add_index = !app.show_add_index;
+                                            app.confirm_drop_index = None;
                                         }
                                     });
-                                    row.col(|ui| {
-                                        let (lbl, bg, fg) = if col.is_numeric {
-                                            ("YES", p.badge_local_bg, p.badge_local_fg)
-                                        } else {
-                                            ("NO", p.panel, p.muted)
-                                        };
-                                        fx::draw_value_pill(ui, lbl, bg, fg);
-                                    });
+                                    if !can_ddl {
+                                        ui.label(
+                                            RichText::new("Read-only connection — unlock writes to manage indexes.")
+                                                .font(font_sans_medium(font::SMALL))
+                                                .color(p.muted),
+                                        );
+                                    }
                                 });
-                            });
+
+                                if app.show_add_index && can_ddl {
+                                    ui.add_space(6.0);
+                                    egui::Frame::NONE
+                                        .fill(p.panel)
+                                        .stroke(Stroke::new(stroke::THIN, p.border))
+                                        .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                                        .inner_margin(Margin::symmetric(12, 10))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new("Index name:")
+                                                        .font(font_sans_medium(font::SMALL))
+                                                        .color(p.text),
+                                                );
+                                                ui.add(
+                                                    TextEdit::singleline(&mut app.new_index_name)
+                                                        .hint_text("auto-generated if empty")
+                                                        .font(font_mono(font::SMALL))
+                                                        .desired_width(220.0),
+                                                );
+                                                ui.checkbox(&mut app.new_index_unique, "UNIQUE");
+                                            });
+                                            ui.add_space(6.0);
+                                            ui.label(
+                                                RichText::new("Select column(s):")
+                                                    .font(font_sans_medium(font::SMALL))
+                                                    .color(p.secondary),
+                                            );
+                                            ui.horizontal_wrapped(|ui| {
+                                                for col in &cols {
+                                                    let mut checked = app
+                                                        .new_index_cols
+                                                        .iter()
+                                                        .any(|c| c == &col.name);
+                                                    if ui
+                                                        .checkbox(&mut checked, col.name.as_str())
+                                                        .changed()
+                                                    {
+                                                        if checked {
+                                                            if !app
+                                                                .new_index_cols
+                                                                .contains(&col.name)
+                                                            {
+                                                                app.new_index_cols
+                                                                    .push(col.name.clone());
+                                                            }
+                                                        } else {
+                                                            app.new_index_cols
+                                                                .retain(|c| c != &col.name);
+                                                        }
+                                                    }
+                                                }
+                                            });
+                                            let preview = crate::driver::build_create_index_sql(
+                                                db_kind,
+                                                &app.active_schema,
+                                                &app.active_table,
+                                                &app.new_index_name,
+                                                &app.new_index_cols,
+                                                app.new_index_unique,
+                                            );
+                                            ui.add_space(6.0);
+                                            match preview {
+                                                Ok(sql) => {
+                                                    ui.label(
+                                                        RichText::new(&sql)
+                                                            .font(font_mono(11.0))
+                                                            .color(p.secondary),
+                                                    );
+                                                    ui.add_space(6.0);
+                                                    if primary_button(ui, "Create Index").clicked()
+                                                    {
+                                                        let label = if app
+                                                            .new_index_name
+                                                            .trim()
+                                                            .is_empty()
+                                                        {
+                                                            "Index created".to_string()
+                                                        } else {
+                                                            format!(
+                                                                "Index '{}' created",
+                                                                app.new_index_name.trim()
+                                                            )
+                                                        };
+                                                        create_sql_to_run = Some((sql, label));
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    ui.label(
+                                                        RichText::new(err.to_string())
+                                                            .font(font_sans_medium(font::SMALL))
+                                                            .color(p.muted),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                }
+
+                                if let Some(drop_name) = app.confirm_drop_index.clone() {
+                                    ui.add_space(6.0);
+                                    let drop_sql = crate::driver::build_drop_index_sql(
+                                        db_kind,
+                                        &app.active_schema,
+                                        &app.active_table,
+                                        &drop_name,
+                                    )
+                                    .unwrap_or_default();
+                                    egui::Frame::NONE
+                                        .fill(Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 20))
+                                        .stroke(Stroke::new(
+                                            stroke::THIN,
+                                            Color32::from_rgb(0xdc, 0x26, 0x26),
+                                        ))
+                                        .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                                        .inner_margin(Margin::symmetric(12, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(format!("Drop index?  {drop_sql}"))
+                                                        .font(font_mono(11.5))
+                                                        .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if primary_button(ui, "Confirm Drop")
+                                                            .clicked()
+                                                        {
+                                                            drop_sql_to_run = Some((
+                                                                drop_sql.clone(),
+                                                                format!(
+                                                                    "Index '{drop_name}' dropped"
+                                                                ),
+                                                            ));
+                                                        }
+                                                        if secondary_button(ui, "Cancel").clicked()
+                                                        {
+                                                            app.confirm_drop_index = None;
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
+
+                                ui.add_space(8.0);
+                                let indexes = structure_opt
+                                    .as_ref()
+                                    .map(|s| s.indexes.as_slice())
+                                    .unwrap_or(&[]);
+                                if indexes.is_empty() {
+                                    ui.label(
+                                        RichText::new(if is_struct_loading {
+                                            "Loading indexes…"
+                                        } else {
+                                            "No indexes found."
+                                        })
+                                        .font(font_sans_medium(font::SMALL))
+                                        .color(p.muted),
+                                    );
+                                } else {
+                                    TableBuilder::new(ui)
+                                        .id_salt("structure_indexes_table")
+                                        .striped(false)
+                                        .resizable(true)
+                                        .column(Column::initial(200.0).at_least(120.0))
+                                        .column(Column::initial(170.0).at_least(100.0))
+                                        .column(Column::initial(66.0).at_least(56.0))
+                                        .column(Column::initial(66.0).at_least(56.0))
+                                        .column(Column::remainder().at_least(130.0))
+                                        .column(Column::initial(74.0).at_least(64.0))
+                                        .header(row_h(), |mut header| {
+                                            for label in [
+                                                "Index Name",
+                                                "Columns",
+                                                "Unique",
+                                                "Primary",
+                                                "Method / Definition",
+                                                "Action",
+                                            ] {
+                                                header.col(|ui| {
+                                                    let r = ui.max_rect();
+                                                    ui.painter().rect_filled(
+                                                        r,
+                                                        CornerRadius::ZERO,
+                                                        p.panel,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .font(font_sans_semibold(font::MONO))
+                                                            .color(p.text),
+                                                    );
+                                                    ui.painter().hline(
+                                                        r.x_range(),
+                                                        r.bottom(),
+                                                        Stroke::new(bw, p.border),
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .body(|body| {
+                                            body.rows(row_h(), indexes.len(), |mut row| {
+                                                let ix = &indexes[row.index()];
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&ix.name)
+                                                            .font(font_mono_medium(12.0))
+                                                            .color(p.text),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(ix.columns.join(", "))
+                                                            .font(font_mono(11.5))
+                                                            .color(p.secondary),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    let (lbl, bg, fg) = if ix.is_unique {
+                                                        ("YES", p.badge_local_bg, p.badge_local_fg)
+                                                    } else {
+                                                        ("NO", p.panel, p.muted)
+                                                    };
+                                                    fx::draw_value_pill(ui, lbl, bg, fg);
+                                                });
+                                                row.col(|ui| {
+                                                    let (lbl, bg, fg) = if ix.is_primary {
+                                                        (
+                                                            "PK",
+                                                            p.badge_staging_bg,
+                                                            p.badge_staging_fg,
+                                                        )
+                                                    } else {
+                                                        ("—", p.panel, p.muted)
+                                                    };
+                                                    fx::draw_value_pill(ui, lbl, bg, fg);
+                                                });
+                                                row.col(|ui| {
+                                                    let info = if ix.definition.is_empty() {
+                                                        ix.method.as_str()
+                                                    } else {
+                                                        ix.definition.as_str()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(info)
+                                                            .font(font_mono(11.0))
+                                                            .color(p.muted),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    if !ix.is_primary && can_ddl {
+                                                        if link_button(ui, "Drop").clicked() {
+                                                            app.confirm_drop_index =
+                                                                Some(ix.name.clone());
+                                                            app.show_add_index = false;
+                                                        }
+                                                    } else {
+                                                        ui.label(RichText::new("—").color(p.muted));
+                                                    }
+                                                });
+                                            });
+                                        });
+                                }
+
+                                if let Some((sql, msg)) = create_sql_to_run {
+                                    app.execute_index_ddl(sql, msg, ctx.clone());
+                                }
+                                if let Some((sql, msg)) = drop_sql_to_run {
+                                    app.execute_index_ddl(sql, msg, ctx.clone());
+                                }
+                            }
+                            StructureSubTab::ForeignKeys => {
+                                let fks = structure_opt
+                                    .as_ref()
+                                    .map(|s| s.foreign_keys.as_slice())
+                                    .unwrap_or(&[]);
+                                if fks.is_empty() {
+                                    ui.label(
+                                        RichText::new(if is_struct_loading {
+                                            "Loading foreign keys…"
+                                        } else {
+                                            "No foreign keys defined on this table."
+                                        })
+                                        .font(font_sans_medium(font::SMALL))
+                                        .color(p.muted),
+                                    );
+                                } else {
+                                    TableBuilder::new(ui)
+                                        .id_salt("structure_fks_table")
+                                        .striped(false)
+                                        .resizable(true)
+                                        .column(Column::initial(200.0).at_least(110.0))
+                                        .column(Column::initial(150.0).at_least(90.0))
+                                        .column(Column::initial(240.0).at_least(140.0))
+                                        .column(Column::initial(100.0).at_least(80.0))
+                                        .column(Column::remainder().at_least(90.0))
+                                        .header(row_h(), |mut header| {
+                                            for label in [
+                                                "Constraint",
+                                                "Column(s)",
+                                                "References",
+                                                "On Update",
+                                                "On Delete",
+                                            ] {
+                                                header.col(|ui| {
+                                                    let r = ui.max_rect();
+                                                    ui.painter().rect_filled(
+                                                        r,
+                                                        CornerRadius::ZERO,
+                                                        p.panel,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(label)
+                                                            .font(font_sans_semibold(font::MONO))
+                                                            .color(p.text),
+                                                    );
+                                                    ui.painter().hline(
+                                                        r.x_range(),
+                                                        r.bottom(),
+                                                        Stroke::new(bw, p.border),
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .body(|body| {
+                                            body.rows(row_h(), fks.len(), |mut row| {
+                                                let fk = &fks[row.index()];
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&fk.name)
+                                                            .font(font_mono_medium(12.0))
+                                                            .color(p.text),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(fk.columns.join(", "))
+                                                            .font(font_mono(11.5))
+                                                            .color(p.secondary),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    let target_lbl = format!(
+                                                        "{}.{}({}) ↗",
+                                                        fk.ref_schema,
+                                                        fk.ref_table,
+                                                        fk.ref_columns.join(", ")
+                                                    );
+                                                    if link_button(ui, &target_lbl).clicked() {
+                                                        jump_to_table = Some((
+                                                            fk.ref_schema.clone(),
+                                                            fk.ref_table.clone(),
+                                                        ));
+                                                    }
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&fk.on_update)
+                                                            .font(font_mono(11.0))
+                                                            .color(p.muted),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(&fk.on_delete)
+                                                            .font(font_mono(11.0))
+                                                            .color(p.muted),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                }
+                            }
+                            StructureSubTab::Ddl => {
+                                ui.horizontal(|ui| {
+                                    if secondary_button(ui, "Open in SQL Editor").clicked() {
+                                        open_ddl_in_sql = true;
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                let mut preview = ddl_text.clone();
+                                egui::ScrollArea::both().show(ui, |ui| {
+                                    ui.add(
+                                        TextEdit::multiline(&mut preview)
+                                            .font(font_mono(12.5))
+                                            .desired_width(f32::INFINITY)
+                                            .interactive(true),
+                                    );
+                                });
+                            }
+                        }
                     });
+
+                if let Some((ref_schema, ref_table)) = jump_to_table {
+                    app.select_table(&ref_table);
+                    if !ref_schema.is_empty() {
+                        app.active_schema = ref_schema;
+                    }
+                    app.grid_view_mode = GridViewMode::Data;
+                }
+                if open_ddl_in_sql {
+                    app.new_sql_tab();
+                    app.active_sql_tab_mut().sql = ddl_text;
+                    app.mark_workspace_dirty();
+                    app.set_screen(Screen::SqlEditor);
+                }
                 return;
             }
 
@@ -1786,6 +2714,11 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             let mut copied_toast: Option<String> = None;
             let mut clicked_row_pk: Option<String> = None;
             let mut clicked_cell: Option<(String, String, String)> = None;
+            let mut ctx_open_inspector = false;
+            let mut ctx_filter: Option<(String, FilterOp, String)> = None;
+            let mut ctx_stage_null: Option<(String, String)> = None;
+            let mut ctx_revert: Option<(String, String)> = None;
+            let mut ctx_toggle_delete: Option<String> = None;
             let can_edit = app.can_edit_active_table();
             let selected_row = app.selected_row_pk.clone();
 
@@ -1902,14 +2835,12 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                     );
 
                                     if is_pending {
-                                        let pulse =
-                                            (ui.input(|i| i.time) as f32 * 2.6).sin() * 0.5 + 0.5;
-                                        let bg = fx::lerp_color(
+                                        // Static amber tint + left accent notch (avoids continuous idle CPU repaints).
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            CornerRadius::ZERO,
                                             p.pending_cell,
-                                            Color32::from_rgb(0xff, 0xf2, 0xc2),
-                                            pulse * 0.45,
                                         );
-                                        ui.painter().rect_filled(fill_rect, CornerRadius::ZERO, bg);
                                         let notch = egui::Rect::from_min_max(
                                             fill_rect.left_top(),
                                             egui::pos2(fill_rect.left() + 3.0, fill_rect.bottom()),
@@ -2047,32 +2978,118 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
                                                     val.to_string(),
                                                 ));
                                             }
-                                            if resp.secondary_clicked() {
+                                            resp.context_menu(|ui| {
                                                 let copy_val =
                                                     if col_mask.is_some() && app.mask_exports {
                                                         shown_val
                                                     } else {
                                                         val
                                                     };
-                                                ctx.copy_text(copy_val.to_string());
-                                                let preview = if copy_val.chars().count() > 28 {
-                                                    format!(
-                                                        "{}…",
-                                                        copy_val.chars().take(28).collect::<String>()
-                                                    )
-                                                } else {
-                                                    copy_val.to_string()
-                                                };
-                                                let sfx = if col_mask.is_some() && app.mask_exports {
-                                                    t.masked_suffix
-                                                } else {
-                                                    ""
-                                                };
-                                                copied_toast = Some(format!(
-                                                    "{}{sfx}",
-                                                    i18n::copied_value_toast(&preview)
-                                                ));
-                                            }
+                                                if ui.button("Copy Cell").clicked() {
+                                                    ctx.copy_text(copy_val.to_string());
+                                                    let preview = if copy_val.chars().count() > 28 {
+                                                        format!(
+                                                            "{}…",
+                                                            copy_val
+                                                                .chars()
+                                                                .take(28)
+                                                                .collect::<String>()
+                                                        )
+                                                    } else {
+                                                        copy_val.to_string()
+                                                    };
+                                                    let sfx =
+                                                        if col_mask.is_some() && app.mask_exports {
+                                                            t.masked_suffix
+                                                        } else {
+                                                            ""
+                                                        };
+                                                    copied_toast = Some(format!(
+                                                        "{}{sfx}",
+                                                        i18n::copied_value_toast(&preview)
+                                                    ));
+                                                    ui.close();
+                                                }
+                                                if ui.button("Inspect Row").clicked() {
+                                                    clicked_row_pk = Some(row_pk.clone());
+                                                    clicked_cell = Some((
+                                                        row_pk.clone(),
+                                                        col.name.clone(),
+                                                        val.to_string(),
+                                                    ));
+                                                    ctx_open_inspector = true;
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                                let is_null_val = val.eq_ignore_ascii_case("NULL");
+                                                if is_null_val {
+                                                    if ui.button("Filter IS NULL").clicked() {
+                                                        ctx_filter = Some((
+                                                            col.name.clone(),
+                                                            FilterOp::IsNull,
+                                                            String::new(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Filter IS NOT NULL").clicked() {
+                                                        ctx_filter = Some((
+                                                            col.name.clone(),
+                                                            FilterOp::IsNotNull,
+                                                            String::new(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                } else if col_mask.is_none() {
+                                                    if ui.button("Filter = value").clicked() {
+                                                        ctx_filter = Some((
+                                                            col.name.clone(),
+                                                            FilterOp::Eq,
+                                                            val.to_string(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if ui.button("Filter != value").clicked() {
+                                                        ctx_filter = Some((
+                                                            col.name.clone(),
+                                                            FilterOp::Neq,
+                                                            val.to_string(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                }
+                                                if can_edit && col_idx != pk_col {
+                                                    ui.separator();
+                                                    if col.is_nullable
+                                                        && col_mask.is_none()
+                                                        && !is_null_val
+                                                        && ui.button("Set NULL").clicked()
+                                                    {
+                                                        ctx_stage_null = Some((
+                                                            row_pk.clone(),
+                                                            col.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    if is_pending
+                                                        && ui.button("Revert Cell").clicked()
+                                                    {
+                                                        ctx_revert = Some((
+                                                            row_pk.clone(),
+                                                            col.name.clone(),
+                                                        ));
+                                                        ui.close();
+                                                    }
+                                                    let del_lbl = if app.is_row_deleted(row_pk) {
+                                                        "Restore Row"
+                                                    } else {
+                                                        "Delete Row"
+                                                    };
+                                                    if ui.button(del_lbl).clicked() {
+                                                        ctx_toggle_delete = Some(row_pk.clone());
+                                                        ui.close();
+                                                    }
+                                                }
+                                            });
                                             if resp.double_clicked()
                                                 && can_edit
                                                 && col_idx != pk_col
@@ -2112,6 +3129,30 @@ pub fn show(app: &mut DbClientApp, ui: &mut Ui) {
             }
             if let Some(cell) = clicked_cell {
                 app.inspected_cell = Some(cell);
+            }
+            if ctx_open_inspector {
+                app.show_inspector = true;
+            }
+            if let Some((col_name, op, val)) = ctx_filter {
+                let id = app.next_filter_id;
+                app.next_filter_id += 1;
+                app.add_filter(FilterChip {
+                    id,
+                    column: col_name,
+                    operator: op,
+                    value: val,
+                });
+            }
+            if let Some((pk, col_name)) = ctx_stage_null {
+                app.stage_edit(&pk, &col_name, "NULL");
+            }
+            if let Some((pk, col_name)) = ctx_revert {
+                app.pending_edits.retain(|e| {
+                    !(e.table == app.active_table && e.row_pk_value == pk && e.column == col_name)
+                });
+            }
+            if let Some(pk) = ctx_toggle_delete {
+                app.toggle_delete_row(&pk);
             }
             if let Some(msg) = copied_toast {
                 app.show_toast(msg, false);

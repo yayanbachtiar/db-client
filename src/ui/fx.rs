@@ -790,31 +790,205 @@ pub fn compute_column_stats(rows: &[Vec<String>], col_idx: usize) -> String {
     }
 }
 
-/// Generates a clean `CREATE TABLE` DDL skeleton from live column metadata.
+/// Generates a dialect-accurate `CREATE TABLE` DDL skeleton with quoted identifiers.
 pub fn generate_create_table_ddl(
     schema: &str,
     table: &str,
     columns: &[crate::driver::ColumnInfo],
 ) -> String {
-    let lines: Vec<String> = columns
-        .iter()
-        .map(|c| {
-            if c.is_primary_key {
-                format!("  {} {} PRIMARY KEY", c.name, c.data_type)
+    let st = crate::driver::TableStructure {
+        schema: schema.to_string(),
+        table: table.to_string(),
+        kind: crate::driver::TableKind::Table,
+        columns: columns.to_vec(),
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        checks: Vec::new(),
+        raw_ddl: None,
+    };
+    generate_structure_ddl(crate::driver::DbKind::Postgres, &st)
+}
+
+/// Generates dialect-accurate DDL for a full `TableStructure`, including quoted identifiers,
+/// `NOT NULL`, `DEFAULT`, single or composite `PRIMARY KEY`, `FOREIGN KEY`, `CHECK`, and indexes.
+/// If the server returned verbatim `raw_ddl` (MySQL `SHOW CREATE TABLE` / SQLite `sqlite_master`),
+/// it is preferred and formatted with a trailing semicolon.
+pub fn generate_structure_ddl(
+    kind: crate::driver::DbKind,
+    structure: &crate::driver::TableStructure,
+) -> String {
+    let q = |ident: &str| crate::driver::quote_ident_for(kind, ident);
+    let target = match kind {
+        crate::driver::DbKind::Sqlite => q(&structure.table),
+        _ => {
+            if structure.schema.is_empty() {
+                q(&structure.table)
             } else {
-                format!("  {} {}", c.name, c.data_type)
+                format!("{}.{}", q(&structure.schema), q(&structure.table))
             }
-        })
+        }
+    };
+
+    if let Some(raw) = structure.raw_ddl.as_deref() {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let mut out = if trimmed.ends_with(';') {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed};")
+            };
+            // Append non-primary explicit index definitions for SQLite when available.
+            if kind == crate::driver::DbKind::Sqlite {
+                for idx in &structure.indexes {
+                    if !idx.is_primary && !idx.definition.trim().is_empty() {
+                        let d = idx.definition.trim();
+                        out.push('\n');
+                        if d.ends_with(';') {
+                            out.push_str(d);
+                        } else {
+                            out.push_str(d);
+                            out.push(';');
+                        }
+                    }
+                }
+            }
+            out.push('\n');
+            return out;
+        }
+    }
+
+    // Collect primary key columns ordered by composite `pk_position` when present.
+    let mut pk_cols: Vec<(u16, usize, &str)> = structure
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.is_primary_key)
+        .map(|(i, c)| (c.pk_position.unwrap_or((i + 1) as u16), i, c.name.as_str()))
         .collect();
-    format!("CREATE TABLE {schema}.{table} (\n{}\n);\n", lines.join(",\n"))
+    pk_cols.sort_by_key(|(pos, i, _)| (*pos, *i));
+
+    let single_inline_pk = pk_cols.len() == 1
+        && structure.foreign_keys.is_empty()
+        && structure.checks.is_empty();
+
+    let mut body: Vec<String> = Vec::new();
+    for col in &structure.columns {
+        let mut line = format!("  {} {}", q(&col.name), col.data_type);
+        if single_inline_pk && col.is_primary_key {
+            line.push_str(" PRIMARY KEY");
+        } else if !col.is_nullable {
+            line.push_str(" NOT NULL");
+        }
+        if let Some(def) = col.default_value.as_deref()
+            && !def.trim().is_empty()
+        {
+            line.push_str(" DEFAULT ");
+            line.push_str(def.trim());
+        }
+        body.push(line);
+    }
+
+    if !single_inline_pk && !pk_cols.is_empty() {
+        let pk_list: Vec<String> = pk_cols.iter().map(|(_, _, n)| q(n)).collect();
+        body.push(format!("  PRIMARY KEY ({})", pk_list.join(", ")));
+    }
+
+    for fk in &structure.foreign_keys {
+        let cols_sql = fk.columns.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+        let ref_cols_sql = fk
+            .ref_columns
+            .iter()
+            .map(|c| q(c))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let ref_tbl = match kind {
+            crate::driver::DbKind::Sqlite => q(&fk.ref_table),
+            _ => {
+                if fk.ref_schema.is_empty() {
+                    q(&fk.ref_table)
+                } else {
+                    format!("{}.{}", q(&fk.ref_schema), q(&fk.ref_table))
+                }
+            }
+        };
+        let mut clause = if fk.name.is_empty() {
+            format!("  FOREIGN KEY ({cols_sql}) REFERENCES {ref_tbl} ({ref_cols_sql})")
+        } else {
+            format!(
+                "  CONSTRAINT {} FOREIGN KEY ({cols_sql}) REFERENCES {ref_tbl} ({ref_cols_sql})",
+                q(&fk.name)
+            )
+        };
+        if !fk.on_update.is_empty() && !fk.on_update.eq_ignore_ascii_case("NO ACTION") {
+            clause.push_str(" ON UPDATE ");
+            clause.push_str(&fk.on_update);
+        }
+        if !fk.on_delete.is_empty() && !fk.on_delete.eq_ignore_ascii_case("NO ACTION") {
+            clause.push_str(" ON DELETE ");
+            clause.push_str(&fk.on_delete);
+        }
+        body.push(clause);
+    }
+
+    for chk in &structure.checks {
+        let expr = chk.expression.trim();
+        if expr.is_empty() {
+            continue;
+        }
+        let body_expr = if expr.to_ascii_uppercase().starts_with("CHECK") {
+            expr.to_string()
+        } else {
+            format!("CHECK ({expr})")
+        };
+        if chk.name.is_empty() {
+            body.push(format!("  {body_expr}"));
+        } else {
+            body.push(format!("  CONSTRAINT {} {body_expr}", q(&chk.name)));
+        }
+    }
+
+    let mut out = format!("CREATE TABLE {target} (\n{}\n);\n", body.join(",\n"));
+
+    for idx in &structure.indexes {
+        if idx.is_primary {
+            continue;
+        }
+        if !idx.definition.trim().is_empty() {
+            let d = idx.definition.trim();
+            if d.ends_with(';') {
+                out.push_str(d);
+            } else {
+                out.push_str(d);
+                out.push(';');
+            }
+            out.push('\n');
+        } else if !idx.columns.is_empty() {
+            let unique = if idx.is_unique { "UNIQUE " } else { "" };
+            let cols_sql = idx
+                .columns
+                .iter()
+                .map(|c| q(c))
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!(
+                "CREATE {unique}INDEX {} ON {target} ({cols_sql});\n",
+                q(&idx.name)
+            ));
+        }
+    }
+
+    out
 }
 
 /// Renders a crisp destructive SQL safety confirmation modal.
 /// Returns `Some(true)` if user confirms execution, `Some(false)` if cancelled.
+/// When `is_production` is true, requires checking the explicit acknowledgment box.
 pub fn show_destructive_sql_modal(
     ctx: &Context,
     sql: &str,
     reason: &str,
+    is_production: bool,
+    prod_ack: &mut bool,
 ) -> Option<bool> {
     let p = palette();
     let neo = is_neo();
@@ -822,6 +996,7 @@ pub fn show_destructive_sql_modal(
     let mut decision = None;
 
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *prod_ack = false;
         return Some(false);
     }
 
@@ -870,12 +1045,28 @@ pub fn show_destructive_sql_modal(
                 })
                 .inner_margin(egui::Margin::symmetric(20, 16))
                 .show(ui, |ui| {
-                    ui.set_width(440.0);
-                    ui.label(
-                        egui::RichText::new(crate::i18n::tr().danger_title)
-                            .font(font_sans_semibold(15.5))
-                            .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
-                    );
+                    ui.set_width(460.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let title = if is_production {
+                            "Confirm Production Query"
+                        } else {
+                            crate::i18n::tr().danger_title
+                        };
+                        ui.label(
+                            egui::RichText::new(title)
+                                .font(font_sans_semibold(15.5))
+                                .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
+                        );
+                        if is_production {
+                            draw_value_pill(
+                                ui,
+                                "PROD",
+                                Color32::from_rgb(0xdc, 0x26, 0x26),
+                                Color32::WHITE,
+                            );
+                        }
+                    });
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(reason)
@@ -885,8 +1076,9 @@ pub fn show_destructive_sql_modal(
                     ui.add_space(10.0);
                     let preview: String = sql.chars().take(240).collect();
                     egui::Frame::NONE
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.5, p.border))
+                        .fill(if neo { Color32::WHITE } else { p.panel })
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
                         .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -896,14 +1088,26 @@ pub fn show_destructive_sql_modal(
                                     .color(p.text),
                             );
                         });
+                    if is_production {
+                        ui.add_space(10.0);
+                        ui.checkbox(
+                            prod_ack,
+                            egui::RichText::new("I understand this query runs against production")
+                                .font(font_sans_medium(12.0))
+                                .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
+                        );
+                    }
                     ui.add_space(14.0);
+                    let can_confirm = !is_production || *prod_ack;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if crate::theme::primary_button(ui, crate::i18n::tr().danger_run_anyway)
-                            .clicked()
-                        {
-                            decision = Some(true);
-                        }
+                        ui.add_enabled_ui(can_confirm, |ui| {
+                            if crate::theme::primary_button(ui, crate::i18n::tr().danger_run_anyway)
+                                .clicked()
+                            {
+                                decision = Some(true);
+                            }
+                        });
                         if crate::theme::secondary_button(ui, crate::i18n::tr().discard).clicked() {
                             decision = Some(false);
                         }
@@ -911,6 +1115,9 @@ pub fn show_destructive_sql_modal(
                 });
         });
 
+    if decision.is_some() {
+        *prod_ack = false;
+    }
     decision
 }
 
@@ -1432,7 +1639,10 @@ pub fn show_unified_titlebar(app: &mut crate::app::DbClientApp, ui: &mut egui::U
                 ui.spacing_mut().item_spacing.x = 6.0;
 
                 // Sidebar toggle (Antigravity-style split-box glyph)
-                if app.screen == crate::app::Screen::DataGrid {
+                if matches!(
+                    app.screen,
+                    crate::app::Screen::DataGrid | crate::app::Screen::SqlEditor
+                ) {
                     let (r, resp) =
                         ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::click());
                     let resp = resp
@@ -1870,6 +2080,433 @@ pub fn parse_connection_url(
     Some((kind, host, port, database, username, password))
 }
 
+/// Renders the live Process List / Active Sessions modal (`pg_stat_activity` / `PROCESSLIST` / SQLite PRAGMAs)
+/// with search filter, Cancel Query, and guarded Terminate Session actions.
+pub fn show_process_list_modal(app: &mut crate::app::DbClientApp, ctx: &Context) {
+    use crate::theme::{font_mono, link_button, primary_button, secondary_button};
+    let p = palette();
+    let neo = is_neo();
+    let bw = border_width();
+    let is_sqlite = app
+        .active_connection()
+        .is_some_and(|c| c.kind == crate::driver::DbKind::Sqlite);
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.show_process_list_modal = false;
+        app.confirm_process_action = None;
+        return;
+    }
+
+    let mut do_refresh = false;
+    let mut do_close = false;
+    let mut run_action: Option<(i64, bool)> = None;
+
+    egui::Area::new(egui::Id::unique("process_list_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(15, 23, 42, 110));
+            if resp.clicked() {
+                do_close = true;
+            }
+        });
+
+    egui::Area::new(egui::Id::unique("process_list_modal"))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(bw, p.border))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .shadow(if neo {
+                    egui::Shadow::NONE
+                } else {
+                    egui::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 0,
+                        color: Color32::from_black_alpha(65),
+                    }
+                })
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    let modal_w = (ctx.content_rect().width() - 80.0).clamp(520.0, 920.0);
+                    ui.set_width(modal_w);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if is_sqlite {
+                                "SQLite Local Diagnostics"
+                            } else {
+                                "Process List / Active Sessions"
+                            })
+                            .font(font_sans_semibold(15.5))
+                            .color(p.text),
+                        );
+                        if app.processes_loading {
+                            ui.add_space(8.0);
+                            inline_spinner(ui, 13.0, p.accent);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if link_button(ui, "×").clicked() {
+                                do_close = true;
+                            }
+                            if secondary_button(ui, "Refresh").clicked() {
+                                do_refresh = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.process_search)
+                            .hint_text("Filter by PID, user, state, or query...")
+                            .font(font_mono(font::SMALL))
+                            .desired_width(f32::INFINITY),
+                    );
+                    if let Some(ref err) = app.processes_error {
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(err)
+                                .font(font_sans_medium(font::SMALL))
+                                .color(Color32::from_rgb(0x9b, 0x1c, 0x1c)),
+                        );
+                    }
+
+                    if let Some((target_id, is_term)) = app.confirm_process_action {
+                        ui.add_space(8.0);
+                        let verb = if is_term {
+                            "Terminate session"
+                        } else {
+                            "Cancel running query on"
+                        };
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgba_unmultiplied(0xdc, 0x26, 0x26, 20))
+                            .stroke(Stroke::new(stroke::THIN, Color32::from_rgb(0xdc, 0x26, 0x26)))
+                            .corner_radius(CornerRadius::same(if neo { 0 } else { 6 }))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{verb} PID {target_id}?"))
+                                            .font(font_sans_semibold(12.5))
+                                            .color(Color32::from_rgb(0x99, 0x1b, 0x1b)),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if primary_button(
+                                                ui,
+                                                if is_term { "Terminate" } else { "Cancel Query" },
+                                            )
+                                            .clicked()
+                                            {
+                                                run_action = Some((target_id, is_term));
+                                                app.confirm_process_action = None;
+                                            }
+                                            if secondary_button(ui, "Back").clicked() {
+                                                app.confirm_process_action = None;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                    }
+
+                    ui.add_space(10.0);
+                    let q = app.process_search.trim().to_ascii_lowercase();
+                    let filtered: Vec<_> = app
+                        .processes
+                        .iter()
+                        .filter(|pr| {
+                            q.is_empty()
+                                || pr.id.to_string().contains(&q)
+                                || pr.user.to_ascii_lowercase().contains(&q)
+                                || pr.database.to_ascii_lowercase().contains(&q)
+                                || pr.state.to_ascii_lowercase().contains(&q)
+                                || pr.query.to_ascii_lowercase().contains(&q)
+                        })
+                        .cloned()
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("process_list_scroll")
+                        .max_height(380.0)
+                        .show(ui, |ui| {
+                            if filtered.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(if app.processes_loading {
+                                        "Loading active sessions…"
+                                    } else {
+                                        "No active sessions matching filter."
+                                    })
+                                    .font(font_sans_medium(font::SMALL))
+                                    .color(p.muted),
+                                );
+                            } else {
+                                for pr in &filtered {
+                                    egui::Frame::NONE
+                                        .fill(p.bg)
+                                        .stroke(Stroke::new(stroke::THIN, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(if neo { 0 } else { 5 }))
+                                        .inner_margin(egui::Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!("PID {}", pr.id))
+                                                        .font(font_mono_medium(11.5))
+                                                        .color(p.text),
+                                                );
+                                                let state_bg =
+                                                    if pr.state.eq_ignore_ascii_case("active")
+                                                        || pr.state.eq_ignore_ascii_case("query")
+                                                    {
+                                                        p.badge_local_bg
+                                                    } else {
+                                                        p.panel
+                                                    };
+                                                let state_fg =
+                                                    if pr.state.eq_ignore_ascii_case("active")
+                                                        || pr.state.eq_ignore_ascii_case("query")
+                                                    {
+                                                        p.badge_local_fg
+                                                    } else {
+                                                        p.muted
+                                                    };
+                                                draw_value_pill(ui, &pr.state, state_bg, state_fg);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "{} · {} · {} ms",
+                                                        pr.user, pr.database, pr.duration_ms
+                                                    ))
+                                                    .font(font_mono(10.5))
+                                                    .color(p.secondary),
+                                                );
+                                                if !is_sqlite {
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if link_button(ui, "Terminate")
+                                                                .clicked()
+                                                            {
+                                                                app.confirm_process_action =
+                                                                    Some((pr.id, true));
+                                                            }
+                                                            if link_button(ui, "Cancel").clicked() {
+                                                                app.confirm_process_action =
+                                                                    Some((pr.id, false));
+                                                            }
+                                                        },
+                                                    );
+                                                }
+                                            });
+                                            if !pr.query.trim().is_empty() {
+                                                ui.add_space(3.0);
+                                                let snippet: String =
+                                                    pr.query.chars().take(180).collect();
+                                                ui.label(
+                                                    egui::RichText::new(snippet)
+                                                        .font(font_mono(11.0))
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            }
+                        });
+                });
+        });
+
+    if do_close {
+        app.show_process_list_modal = false;
+        app.confirm_process_action = None;
+    } else if do_refresh {
+        app.refresh_process_list(ctx);
+    } else if let Some((id, terminate)) = run_action {
+        app.run_process_action(id, terminate, ctx);
+    }
+}
+
+/// Renders the Global Cross-Table Data Search modal (`Cmd+Shift+F`).
+pub fn show_global_search_modal(app: &mut crate::app::DbClientApp, ctx: &Context) {
+    use crate::theme::{font_mono, link_button, primary_button, secondary_button};
+    let p = palette();
+    let neo = is_neo();
+    let bw = border_width();
+    let is_prod = app
+        .active_connection()
+        .is_some_and(|c| c.environment.is_read_only());
+
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.stop_global_search();
+        app.show_global_search_modal = false;
+        return;
+    }
+
+    let mut do_close = false;
+    let mut do_search = false;
+    let mut do_stop = false;
+    let mut jump_hit: Option<crate::global_search::SearchHit> = None;
+
+    egui::Area::new(egui::Id::unique("global_search_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(0.0, 0.0))
+        .show(ctx, |ui| {
+            let screen = ctx.content_rect();
+            let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(15, 23, 42, 110));
+            if resp.clicked() {
+                do_close = true;
+            }
+        });
+
+    egui::Area::new(egui::Id::unique("global_search_modal"))
+        .order(egui::Order::Tooltip)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(p.panel)
+                .stroke(Stroke::new(bw, p.border))
+                .corner_radius(CornerRadius::same(if neo { 0 } else { 10 }))
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    let modal_w = (ctx.content_rect().width() - 80.0).clamp(520.0, 860.0);
+                    ui.set_width(modal_w);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Global Cross-Table Data Search")
+                                .font(font_sans_semibold(15.5))
+                                .color(p.text),
+                        );
+                        if app.global_search_running {
+                            ui.add_space(6.0);
+                            inline_spinner(ui, 13.0, p.accent);
+                            let (done, total) = app.global_search_progress;
+                            ui.label(
+                                egui::RichText::new(format!("{done} / {total} tables"))
+                                    .font(font_mono(11.0))
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if link_button(ui, "×").clicked() {
+                                do_close = true;
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut app.global_search_query)
+                                .hint_text("Search value across all tables (e.g. ord_10482, alice@example.com)")
+                                .font(font_mono(font::SMALL))
+                                .desired_width((ui.available_width() - 180.0).max(200.0)),
+                        );
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            do_search = true;
+                        }
+                        ui.checkbox(&mut app.global_search_exact, "Exact");
+                        if app.global_search_running {
+                            if secondary_button(ui, "Stop").clicked() {
+                                do_stop = true;
+                            }
+                        } else if primary_button(ui, "Search").clicked() {
+                            do_search = true;
+                        }
+                    });
+
+                    if is_prod && !app.global_search_exact {
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut app.global_search_prod_ack,
+                            "I understand full-text LIKE scan on PRODUCTION may scan many rows",
+                        );
+                    }
+
+                    ui.add_space(10.0);
+                    ui.label(
+                        egui::RichText::new(format!("{} hit(s)", app.global_search_results.len()))
+                            .font(font_mono(10.5))
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("global_search_results_scroll")
+                        .max_height(340.0)
+                        .show(ui, |ui| {
+                            if app.global_search_results.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(if app.global_search_running {
+                                        "Scanning tables…"
+                                    } else {
+                                        "No matches yet."
+                                    })
+                                    .font(font_sans_medium(font::SMALL))
+                                    .color(p.muted),
+                                );
+                            } else {
+                                for hit in &app.global_search_results {
+                                    let shown_val = app.mask_display_value(&hit.column, &hit.value);
+                                    egui::Frame::NONE
+                                        .fill(p.bg)
+                                        .stroke(Stroke::new(stroke::THIN, p.border_subtle))
+                                        .corner_radius(CornerRadius::same(if neo { 0 } else { 5 }))
+                                        .inner_margin(egui::Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let title = format!(
+                                                    "{}.{} · {} ({}={})",
+                                                    hit.schema,
+                                                    hit.table,
+                                                    hit.column,
+                                                    hit.pk_column,
+                                                    hit.pk_value
+                                                );
+                                                if link_button(ui, &title).clicked() {
+                                                    jump_hit = Some(hit.clone());
+                                                }
+                                                ui.label(
+                                                    egui::RichText::new(shown_val)
+                                                        .font(font_mono(11.0))
+                                                        .color(p.secondary),
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                });
+        });
+
+    if do_close {
+        app.stop_global_search();
+        app.show_global_search_modal = false;
+    } else if do_stop {
+        app.stop_global_search();
+    } else if do_search {
+        app.start_global_search(ctx);
+    } else if let Some(hit) = jump_hit {
+        app.stop_global_search();
+        app.show_global_search_modal = false;
+        app.select_table(&hit.table);
+        app.selected_row_pk = Some(hit.pk_value);
+        app.set_screen(crate::app::Screen::DataGrid);
+        app.grid_view_mode = crate::app::GridViewMode::Data;
+    }
+}
+
 /// Extracts `sslmode=` or `ssl-mode=` from a connection URL query string, if present.
 pub fn parse_ssl_mode_from_url(raw: &str) -> Option<crate::driver::SslMode> {
     let (_, query) = raw.trim().split_once('?')?;
@@ -1882,4 +2519,141 @@ pub fn parse_ssl_mode_from_url(raw: &str) -> Option<crate::driver::SslMode> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod ddl_tests {
+    use super::*;
+    use crate::driver::{
+        CheckConstraintInfo, ColumnInfo, DbKind, ForeignKeyInfo, IndexInfo, TableKind,
+        TableStructure,
+    };
+
+    #[test]
+    fn generates_quoted_composite_pk_fk_check_and_indexes_for_postgres() {
+        let st = TableStructure {
+            schema: "public".into(),
+            table: "order".into(),
+            kind: TableKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "tenant_id".into(),
+                    data_type: "bigint".into(),
+                    is_primary_key: true,
+                    is_numeric: true,
+                    is_nullable: false,
+                    pk_position: Some(2),
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "user".into(),
+                    data_type: "bigint".into(),
+                    is_primary_key: true,
+                    is_numeric: true,
+                    is_nullable: false,
+                    pk_position: Some(1),
+                    ..Default::default()
+                },
+                ColumnInfo {
+                    name: "status".into(),
+                    data_type: "text".into(),
+                    is_nullable: false,
+                    default_value: Some("'pending'::text".into()),
+                    ..Default::default()
+                },
+            ],
+            indexes: vec![
+                IndexInfo {
+                    name: "order_pkey".into(),
+                    columns: vec!["user".into(), "tenant_id".into()],
+                    is_unique: true,
+                    is_primary: true,
+                    method: "btree".into(),
+                    definition: String::new(),
+                },
+                IndexInfo {
+                    name: "idx_order_status".into(),
+                    columns: vec!["status".into()],
+                    is_unique: false,
+                    is_primary: false,
+                    method: "btree".into(),
+                    definition: String::new(),
+                },
+            ],
+            foreign_keys: vec![ForeignKeyInfo {
+                name: "fk_order_user".into(),
+                columns: vec!["user".into()],
+                ref_schema: "public".into(),
+                ref_table: "users".into(),
+                ref_columns: vec!["id".into()],
+                on_update: "NO ACTION".into(),
+                on_delete: "CASCADE".into(),
+            }],
+            checks: vec![CheckConstraintInfo {
+                name: "chk_status".into(),
+                expression: "CHECK (status <> '')".into(),
+            }],
+            raw_ddl: None,
+        };
+
+        let ddl = generate_structure_ddl(DbKind::Postgres, &st);
+        assert!(ddl.contains("CREATE TABLE \"public\".\"order\" ("));
+        assert!(ddl.contains("\"status\" text NOT NULL DEFAULT 'pending'::text"));
+        assert!(ddl.contains("PRIMARY KEY (\"user\", \"tenant_id\")"));
+        assert!(ddl.contains(
+            "CONSTRAINT \"fk_order_user\" FOREIGN KEY (\"user\") REFERENCES \"public\".\"users\" (\"id\") ON DELETE CASCADE"
+        ));
+        assert!(ddl.contains("CONSTRAINT \"chk_status\" CHECK (status <> '')"));
+        assert!(ddl.contains("CREATE INDEX \"idx_order_status\" ON \"public\".\"order\" (\"status\");"));
+        assert!(!ddl.contains("order_pkey"));
+    }
+
+    #[test]
+    fn generates_backtick_quoted_ddl_for_mysql_fallback() {
+        let st = TableStructure {
+            schema: "shop".into(),
+            table: "order".into(),
+            kind: TableKind::Table,
+            columns: vec![ColumnInfo {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                is_primary_key: true,
+                is_numeric: true,
+                is_nullable: false,
+                pk_position: Some(1),
+                ..Default::default()
+            }],
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            raw_ddl: None,
+        };
+        let ddl = generate_structure_ddl(DbKind::Mysql, &st);
+        assert!(ddl.contains("CREATE TABLE `shop`.`order` ("));
+        assert!(ddl.contains("`id` bigint PRIMARY KEY"));
+    }
+
+    #[test]
+    fn prefers_raw_ddl_for_sqlite_and_appends_indexes() {
+        let st = TableStructure {
+            schema: "main".into(),
+            table: "items".into(),
+            kind: TableKind::Table,
+            columns: Vec::new(),
+            indexes: vec![IndexInfo {
+                name: "idx_items_code".into(),
+                columns: vec!["code".into()],
+                is_unique: true,
+                is_primary: false,
+                method: "btree".into(),
+                definition: "CREATE UNIQUE INDEX idx_items_code ON items(code)".into(),
+            }],
+            foreign_keys: Vec::new(),
+            checks: Vec::new(),
+            raw_ddl: Some("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT)".into()),
+        };
+        let ddl = generate_structure_ddl(DbKind::Sqlite, &st);
+        assert!(ddl.contains("CREATE TABLE items (id INTEGER PRIMARY KEY, code TEXT);"));
+        assert!(ddl.contains("CREATE UNIQUE INDEX idx_items_code ON items(code);"));
+    }
 }

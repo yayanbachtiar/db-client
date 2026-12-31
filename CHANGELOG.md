@@ -5,6 +5,37 @@ All notable changes to **DB Client** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-31
+
+### Added
+- **SSL Mode & CA Cert Support** (`329a9a6`): `disable`, `prefer`, `require`, `verify-ca`, and `verify-full` with optional custom CA certificate path for PostgreSQL and MySQL.
+- **SQLite Native File Picker (`Open File…`)**: clean SQLite connection form with path input, non-blocking OS file dialog, and automatic connection-name fill from file stem.
+- **Rich Table Structure Introspection**: 4 sub-tabs in Structure view (**Columns**, **Indexes**, **Foreign Keys** with clickable `↗` jump, and dialect-accurate quoted **DDL** with `Copy DDL` and `Open in SQL Editor`).
+- **Index Management DDL (`+ Add Index` / `Drop Index`)**: create and drop indexes directly from **Structure → Indexes** with live SQL preview, `UNIQUE` toggle, and inline confirmation before dropping.
+- **Whole-Row Inspector & Type-Aware Editors**: inspect all fields of a selected row with **`Search field...`**, batch **`Apply (N)`**, boolean toggle pills, `ENUM` dropdown pickers, live JSON validation + `Pretty`, and **`Set NULL` / `Use Default`** chips.
+- **Process List & Terminate**: monitor active sessions (`pg_stat_activity` / `information_schema.PROCESSLIST` / SQLite PRAGMAs) from `Cmd+K` with filter, **Cancel Query**, and guarded **Terminate** actions.
+- **Global Cross-Table Data Search (`Cmd+Shift+F`)**: search values across all tables (`Exact` / `Contains`) with streaming results, **Stop** button, Privacy Mask support, and click-to-jump.
+- **SQL Editor Upgrades**: collapsible **Schema Explorer** sidebar (lazy column fetch + click-to-insert), inline **`Cmd+F` Find & Replace All**, pre-run SQL lint diagnostics (`src/sql_lint.rs`), **`Cancel`** running query (`AbortHandle`), result history, pinned results, and Right/Bottom dock toggle.
+- **Saved Table Views (`saved_views.json`)**: save and apply `raw_where`, sort, `hidden_columns`, and `page_size` presets per table via the **`Views`** dropdown, plus persistent `hidden_columns_by_table` when switching tables.
+- **Data Grid Context Menu**: right-click cell menu with `Copy Cell`, `Inspect Row`, `Filter = / != / IS NULL`, `Set NULL`, `Revert Cell`, and `Delete / Restore Row`.
+- **Connection Manager Polish**: environment grouping (`PRODUCTION` with `RO` badge, `STAGING`, `LOCAL`) and password-free **DataGrip XML / DBeaver JSON importer** (`src/import.rs`).
+- **`--demo` Mode**: launch `Latch --demo` with safe sample data for demos and screenshots.
+- **Benchmarks & Coverage CI**: zero-dependency `benches/core_bench.rs`, reproducible `scripts/bench.sh`, and `.github/workflows/coverage.yml` (`cargo-llvm-cov` on core/safety modules).
+
+### Changed
+- Migrated repository, crate, bundle, and OS storage/keychain identifiers from `db-client` to `latch` (`com.yayanbachtiar.latch`, `8ddc94f`).
+- `Cmd+P` now opens the Command Palette fuzzy switcher when connected.
+- Synced `README.md` and `docs/architecture.md` with current modules, `84` unit tests, Apple M1 benchmarks, and `--demo` screenshot instructions.
+
+### Fixed
+- **SQLite:** removed O(N) `SELECT COUNT(*)` scan on connect in `list_tables()`, fixed `TABLES`/`VERSION` snippets to emit native SQLite SQL, added `expects_single_row` rollback guard in `apply_changes()`, and enforced `PRAGMA query_only = ON` plus a read-only `PRAGMA` allowlist.
+- **Idle CPU:** replaced continuous sine-wave pending-cell animation in Data Grid with a static amber highlight and left accent notch.
+- **Atomic Persistence:** switched `pinned_tables.json`, `history.json`, and `saved_queries.json` to atomic temp-file+rename writes.
+
+### Security
+- Destructive SQL confirmation modal on `production` connections now requires an explicit acknowledgment checkbox before execution.
+- Global `LIKE` scan on `production` connections requires explicit acknowledgment and masks result previews when Privacy Mode is active.
+
 ## [0.1.5] - 2026-12-31
 
 ### Added

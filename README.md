@@ -6,7 +6,7 @@ A fast, native desktop database client for **PostgreSQL**, **MySQL**, and **SQLi
 
 No Electron. No background daemons. Passwords stay in your OS keychain, data edits are staged before commit, and destructive SQL requires explicit confirmation.
 
-![Version](https://img.shields.io/badge/version-0.1.5-blue)
+![Version](https://img.shields.io/badge/version-0.2.0-blue)
 ![Rust](https://img.shields.io/badge/rust-2024%20edition-orange)
 ![Databases](https://img.shields.io/badge/db-PostgreSQL%20%7C%20MySQL%20%7C%20SQLite-2563eb)
 ![License](https://img.shields.io/badge/license-MIT-green)
@@ -16,31 +16,79 @@ No Electron. No background daemons. Passwords stay in your OS keychain, data edi
 ## Key Features
 
 ### Connection-Scoped Workspace
-- **Connections-first launch:** Starts on the Connection Manager so Data Grid and SQL Editor are always bound to an active database connection.
-- **Per-connection session isolation:** SQL tabs and table filters are scoped per connection and preserved when switching between connections.
+- **Connections-first launch:** Starts on the Connection Manager so Data Grid and SQL Editor are always bound to an active database connection, grouped by environment (`PRODUCTION` with `RO` badge, `STAGING`, `LOCAL`).
+- **PostgreSQL, MySQL & SQLite:** Full support including **SQLite Open File…** native picker (`:memory:` or local `.db`/`.sqlite`), **SSL Mode** (`disable` → `verify-full`) with optional CA cert, and **DataGrip XML / DBeaver JSON importer** (passwords never imported).
+- **Per-connection session isolation:** SQL tabs, open tables, and filters are scoped per connection and persisted crash-safely (`workspaces.json`).
 - **Explicit disconnect & uncommitted guards:** Switching connections or disconnecting with staged edits triggers a confirmation modal before anything is discarded.
 - **URL quick-import:** Paste a `postgres://` or `mysql://` connection string to populate the form automatically.
 - **Environment tags:** Mark connections as `local`, `staging`, or `production (read-only)`. Production connections enforce read-only sessions and block grid writes.
+- **Client-side PII Data Masking (`Cmd+Shift+M`):** Mask emails, phones, tokens, and secrets across grid, SQL results, Row Inspector, and clipboard exports without mutating DB data.
 
-### Data Grid & Staging Workflow
+### Data Grid, Structure & Staging Workflow
 - **Virtualized table grid:** Smooth horizontal and vertical scrolling powered by `egui_extras::TableBuilder`.
 - **TablePlus-style staging:** Double-click any cell (or use **+ Row**, **Duplicate**, or **Delete Row**) to stage changes locally. Inspect the generated **Diff** drawer before committing everything in **one atomic transaction** (`Cmd+S`).
 - **Accurate pagination:** Fetches `page_size + 1` rows so the Next page button never leads to an empty page. Supports `25 / 50 / 100` rows per page.
-- **Server-side filtering & sorting:** Add typed filter chips (`=`, `!=`, `>`, `<`, `>=`, `<=`, `ILIKE`) and click column headers to sort.
-- **In-page quick search:** Filter currently loaded rows instantly with the `"Cari di halaman..."` box.
-- **Column visibility picker & Structure view:** Show/hide columns, inspect table schema (`PK`, data type, numeric flags), and copy `CREATE TABLE` DDL.
-- **Cell Inspector panel:** View and edit long values or pretty-printed JSON in a side panel, see column quick stats (`min`, `max`, `avg`, `sum`, `null`), and copy `UPDATE` / `DELETE` SQL snippets.
-- **One-click exports:** Copy grid or query results as **CSV**, **JSON**, or SQL **`INSERT`** statements.
+- **Typed, index-friendly server filtering & sorting:** Add typed filter chips (`=`, `!=`, `>`, `<`, `>=`, `<=`, `ILIKE`, `IS NULL`, `IS NOT NULL`, `IN`), optional raw `WHERE`, and click column headers to sort.
+- **Whole-Row Inspector panel:** Inspect **all fields** of the selected row with a **`Search field...`** filter, per-field copy, multi-field batch **Apply (N)**, **Copy Row JSON**, and **DELETE SQL**.
+- **Rich Structure view & Index DDL:** Explore **Columns** (type, `Null`, `Default`, composite `PK #`, `FK`, comments), **Indexes** (**`+ Add Index`** / **`Drop Index`** with live SQL preview), **Foreign Keys** (clickable `↗` jump), and dialect-accurate quoted **DDL** (`Copy DDL` / `Open in SQL Editor`).
+- **Process List & Terminate:** Inspect active sessions (`pg_stat_activity` / `information_schema.PROCESSLIST` / SQLite PRAGMAs) from `Cmd+K`, with **Cancel** and guarded **Terminate** actions.
+- **One-click exports:** Copy grid or query results as **CSV**, **JSON**, **Markdown**, or SQL **`INSERT`** statements.
 
 ### SQL Editor & Safety Guards
-- **Multi-tab SQL editor** with syntax highlighting, SQL formatter, tab duplication, and quick dialect-aware snippets (`SELECT *`, `COUNT`, `TABLES`, `VERSION`).
-- **Destructive SQL guard:** Intercepts `DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE`, and `DELETE` / `UPDATE` statements missing a `WHERE` clause — even after `--` line or `/* ... */` block comments or in multi-statement batches.
+- **Multi-tab, renameable SQL editor** with syntax highlighting, autocomplete, SQL formatter, dialect-aware script splitter (`Cmd+Enter` run selection/statement, `Cmd+Shift+Enter` run all), result history/pinning, and Right/Bottom results dock toggle.
+- **Destructive SQL guard:** Intercepts `DROP TABLE/DATABASE/SCHEMA`, `TRUNCATE`, and `DELETE` / `UPDATE` statements missing a `WHERE` clause — even after `--` line or `/* ... */` block comments or in multi-statement batches — with an explicit acknowledgment checkbox on production.
 - **Persistent history & saved queries:** Deduplicated query history (newest 25) and named query bookmarks stored locally in your app data directory.
 
 ### Themes & Navigation
-- **Two built-in themes:** Toggle between **Neo-Brutalism** (high-contrast borders & hard shadows) and **Clean Light** anytime.
-- **Command Palette (`Cmd+K`):** Jump to tables, switch connections, toggle panels/themes, or run workspace actions from the keyboard.
+- **Four built-in themes:** Toggle between **Clean Light**, **Neo-Brutalism**, **Glass Light**, and **Glass Dark** (with native macOS vibrancy and EN/ID localization).
+- **Command Palette (`Cmd+K`):** Jump to tables, switch connections, open **Process List**, toggle Privacy Mask/panels/themes, or run workspace actions from the keyboard.
 - **Built-in shortcuts cheat-sheet (`Cmd+/`):** Always one keypress away.
+
+---
+
+## Screenshots & Demo Mode
+
+Launch **Latch** with safe sample data (no live database or credentials needed) to capture clean screenshots for **LinkedIn**, **Threads**, or docs:
+
+```bash
+cargo run --release -- --demo
+```
+
+Recommended shots for sharing:
+1. **Connections Manager** — grouped `PRODUCTION` / `STAGING` / `LOCAL` + SQLite `Open File…`
+2. **Data Grid + Whole-Row Inspector** — toggle `Cmd+Shift+M` (Privacy Mask) for a clean security shot
+3. **Structure → Indexes / DDL** — showing composite PK, FKs, and `+ Add Index` SQL preview
+4. **SQL Editor** — docked results with pinned snapshot + `Cmd+K` Command Palette
+
+*(Drop captured PNGs into `docs/screenshots/` and embed them here.)*
+
+---
+
+## Benchmarks & Quality
+
+Measured on **Apple M1 · Darwin arm64 · `rustc 1.99.0` (release, thin LTO, stripped)**:
+
+| Metric | Value |
+| :--- | ---: |
+| Release binary size (`target/release/latch`) | **13.84 MB** (`14,510,304` bytes) |
+| Unit tests (`cargo test`) | **84 passing** |
+| Core coverage CI | `.github/workflows/coverage.yml` (`cargo-llvm-cov`, core/safety modules) |
+
+### Core Micro-Benchmarks (`cargo bench --bench core_bench`)
+
+| Benchmark | Iterations | Median | p95 | Throughput |
+| :--- | ---: | ---: | ---: | ---: |
+| `sql_script::split_statements (26 stmts)` | 2000 | 25.62 µs | 39.33 µs | 35,708 ops/s |
+| `masking::match_and_mask (6 cols)` | 5000 | 5.50 µs | 6.50 µs | 173,772 ops/s |
+| `masking::hash_preview (email)` | 10000 | 0.08 µs | 0.08 µs | 9,512,865 ops/s |
+| `query_builder::build_table_page_sql (PG)` | 5000 | 1.88 µs | 2.00 µs | 517,288 ops/s |
+| `autocomplete::suggest (alias dot)` | 3000 | 1.42 µs | 1.46 µs | 699,600 ops/s |
+
+Reproduce anytime (add `--with-runtime` to also sample live idle RSS & CPU using `--demo`):
+
+```bash
+bash scripts/bench.sh --with-runtime
+```
 
 ---
 
@@ -132,13 +180,21 @@ The script compiles the release binary, generates `AppIcon.icns`, writes `Info.p
 
 ## Roadmap
 
-- Composite `(schema, table)` keys for tables sharing names across schemas
-- Composite primary key support for inline editing
-- Run current statement / selected SQL (`Cmd+Enter` vs `Cmd+Shift+Enter`)
-- Cancel running queries and persistent/renameable SQL tabs
-- Schema sidebar inside SQL Editor
-- Dedicated `Cmd+P` "Open Anything" fuzzy modal & `Switch Database` action
-- SSL mode configuration and SSH tunneling
+- [x] SQLite support with native **Open File…** picker
+- [x] Client-side PII Data Masking (`Cmd+Shift+M`)
+- [x] SSL mode configuration & optional CA cert (PostgreSQL & MySQL)
+- [x] Run current statement / selected SQL (`Cmd+Enter` vs `Cmd+Shift+Enter`)
+- [x] Persistent & renameable SQL tabs (`workspaces.json`)
+- [x] Rich Structure introspection (Constraints, Indexes, FKs, quoted DDL, `+ Add` / `Drop Index`)
+- [x] Whole-Row Inspector with field search & Process List / Terminate modal
+- [x] Cancel running SQL queries (task abort handle + `Cancel` button)
+- [x] Type-aware cell editors in Row Inspector (`bool` pills, `ENUM` dropdown, live JSON check, `Set NULL` / `Use Default`)
+- [x] Schema sidebar inside SQL Editor (collapsible, lazy columns, click-to-insert)
+- [x] `Cmd+F` Find & Replace + live pre-run SQL lint diagnostics (`src/sql_lint.rs`)
+- [x] Atomic JSON persistence & `saved_views.json` support (`src/store.rs`) + per-table column visibility memory
+- [x] `Cmd+P` quick-open Command Palette shortcut
+- [ ] Composite `(schema, table)` keys & composite primary key inline editing
+- [ ] SSH tunneling *(requires optional `russh` dependency)*
 
 ---
 

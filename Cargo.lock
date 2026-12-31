@@ -2026,7 +2026,7 @@ dependencies = [
 
 [[package]]
 name = "latch"
-version = "0.1.5"
+version = "0.2.0"
 dependencies = [
  "apple-native-keyring-store",
  "async-trait",

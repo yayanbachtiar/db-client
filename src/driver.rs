@@ -142,12 +142,221 @@ pub struct TableInfo {
     pub has_primary_key: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
     pub is_primary_key: bool,
     pub is_numeric: bool,
+    #[serde(default = "default_true")]
+    pub is_nullable: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub pk_position: Option<u16>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub enum_values: Vec<String>,
+}
+
+impl Default for ColumnInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            data_type: String::new(),
+            is_primary_key: false,
+            is_numeric: false,
+            is_nullable: true,
+            default_value: None,
+            pk_position: None,
+            comment: None,
+            enum_values: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableKind {
+    #[default]
+    Table,
+    View,
+    MaterializedView,
+    PartitionedTable,
+}
+
+impl TableKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Table => "TABLE",
+            Self::View => "VIEW",
+            Self::MaterializedView => "MATVIEW",
+            Self::PartitionedTable => "PARTITIONED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub is_unique: bool,
+    pub is_primary: bool,
+    pub method: String,
+    #[serde(default)]
+    pub definition: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyInfo {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: String,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    #[serde(default)]
+    pub on_update: String,
+    #[serde(default)]
+    pub on_delete: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckConstraintInfo {
+    pub name: String,
+    pub expression: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableStructure {
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub kind: TableKind,
+    pub columns: Vec<ColumnInfo>,
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+    #[serde(default)]
+    pub checks: Vec<CheckConstraintInfo>,
+    #[serde(default)]
+    pub raw_ddl: Option<String>,
+}
+
+/// Active database session / process entry (PostgreSQL `pg_stat_activity`, MySQL `PROCESSLIST`, or SQLite PRAGMA info).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub id: i64,
+    pub user: String,
+    pub database: String,
+    #[serde(default)]
+    pub client_addr: String,
+    pub state: String,
+    #[serde(default)]
+    pub duration_ms: i64,
+    pub query: String,
+}
+
+/// Builds a quoted, dialect-accurate `CREATE [UNIQUE] INDEX` SQL statement.
+pub fn build_create_index_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    index_name: &str,
+    columns: &[String],
+    is_unique: bool,
+) -> Result<String, AppError> {
+    if table.trim().is_empty() {
+        return Err(AppError::Validation("Table name cannot be empty".into()));
+    }
+    let clean_cols: Vec<String> = columns
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .map(|c| c.to_string())
+        .collect();
+    if clean_cols.is_empty() {
+        return Err(AppError::Validation("Select at least one column for the index".into()));
+    }
+    let default_name = format!(
+        "{}_{}_{}",
+        if is_unique { "uniq" } else { "idx" },
+        table.trim(),
+        clean_cols.join("_")
+    );
+    let final_name = if index_name.trim().is_empty() {
+        default_name.as_str()
+    } else {
+        index_name.trim()
+    };
+    let q = |ident: &str| quote_ident_for(kind, ident);
+    let unique_kw = if is_unique { "UNIQUE " } else { "" };
+    let target = match kind {
+        DbKind::Sqlite => q(table.trim()),
+        _ => {
+            if schema.trim().is_empty() {
+                q(table.trim())
+            } else {
+                format!("{}.{}", q(schema.trim()), q(table.trim()))
+            }
+        }
+    };
+    let cols_sql = clean_cols.iter().map(|c| q(c)).collect::<Vec<_>>().join(", ");
+    Ok(format!(
+        "CREATE {unique_kw}INDEX {} ON {target} ({cols_sql});",
+        q(final_name)
+    ))
+}
+
+/// Builds a quoted, dialect-accurate `DROP INDEX` SQL statement.
+pub fn build_drop_index_sql(
+    kind: DbKind,
+    schema: &str,
+    table: &str,
+    index_name: &str,
+) -> Result<String, AppError> {
+    let idx = index_name.trim();
+    if idx.is_empty() {
+        return Err(AppError::Validation("Index name cannot be empty".into()));
+    }
+    let q = |ident: &str| quote_ident_for(kind, ident);
+    match kind {
+        DbKind::Postgres => {
+            if schema.trim().is_empty() {
+                Ok(format!("DROP INDEX {};", q(idx)))
+            } else {
+                Ok(format!("DROP INDEX {}.{};", q(schema.trim()), q(idx)))
+            }
+        }
+        DbKind::Mysql => {
+            if table.trim().is_empty() {
+                return Err(AppError::Validation("Table name is required to drop a MySQL index".into()));
+            }
+            let target = if schema.trim().is_empty() {
+                q(table.trim())
+            } else {
+                format!("{}.{}", q(schema.trim()), q(table.trim()))
+            };
+            Ok(format!("DROP INDEX {} ON {target};", q(idx)))
+        }
+        DbKind::Sqlite => Ok(format!("DROP INDEX {};", q(idx))),
+    }
+}
+
+/// Returns `true` for unambiguous boolean column types across engines.
+/// Intentionally excludes MySQL `tinyint(1)` which is also used for small integers.
+pub fn is_boolean_type(kind: DbKind, data_type: &str) -> bool {
+    let dt = data_type.trim().to_ascii_lowercase();
+    match kind {
+        DbKind::Postgres => matches!(dt.as_str(), "bool" | "boolean"),
+        DbKind::Mysql => matches!(dt.as_str(), "bool" | "boolean"),
+        DbKind::Sqlite => matches!(dt.as_str(), "bool" | "boolean"),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -335,5 +544,78 @@ mod tests {
             Some(SslMode::VerifyFull)
         );
         assert_eq!(SslMode::from_url_param("bogus"), None);
+    }
+
+    #[test]
+    fn boolean_type_detection_excludes_mysql_tinyint() {
+        assert!(is_boolean_type(DbKind::Postgres, "boolean"));
+        assert!(is_boolean_type(DbKind::Postgres, "BOOL"));
+        assert!(is_boolean_type(DbKind::Mysql, "boolean"));
+        assert!(!is_boolean_type(DbKind::Mysql, "tinyint(1)"));
+        assert!(is_boolean_type(DbKind::Sqlite, "BOOLEAN"));
+        assert!(!is_boolean_type(DbKind::Sqlite, "INTEGER"));
+    }
+
+    #[test]
+    fn column_info_deserializes_legacy_shape() {
+        let raw = r#"{"name":"id","data_type":"integer","is_primary_key":true,"is_numeric":true}"#;
+        let col: ColumnInfo = serde_json::from_str(raw).expect("legacy ColumnInfo");
+        assert!(col.is_nullable);
+        assert!(col.default_value.is_none());
+        assert!(col.pk_position.is_none());
+        assert!(col.enum_values.is_empty());
+    }
+
+    #[test]
+    fn builds_create_and_drop_index_sql_per_dialect() {
+        assert_eq!(
+            build_create_index_sql(
+                DbKind::Postgres,
+                "public",
+                "orders",
+                "",
+                &["user_id".into(), "status".into()],
+                false
+            )
+            .unwrap(),
+            "CREATE INDEX \"idx_orders_user_id_status\" ON \"public\".\"orders\" (\"user_id\", \"status\");"
+        );
+        assert_eq!(
+            build_create_index_sql(
+                DbKind::Mysql,
+                "shop",
+                "users",
+                "uniq_email",
+                &["email".into()],
+                true
+            )
+            .unwrap(),
+            "CREATE UNIQUE INDEX `uniq_email` ON `shop`.`users` (`email`);"
+        );
+        assert_eq!(
+            build_create_index_sql(
+                DbKind::Sqlite,
+                "main",
+                "items",
+                "idx_code",
+                &["code".into()],
+                false
+            )
+            .unwrap(),
+            "CREATE INDEX \"idx_code\" ON \"items\" (\"code\");"
+        );
+        assert_eq!(
+            build_drop_index_sql(DbKind::Postgres, "public", "orders", "idx_x").unwrap(),
+            "DROP INDEX \"public\".\"idx_x\";"
+        );
+        assert_eq!(
+            build_drop_index_sql(DbKind::Mysql, "shop", "orders", "idx_x").unwrap(),
+            "DROP INDEX `idx_x` ON `shop`.`orders`;"
+        );
+        assert_eq!(
+            build_drop_index_sql(DbKind::Sqlite, "main", "orders", "idx_x").unwrap(),
+            "DROP INDEX \"idx_x\";"
+        );
+        assert!(build_create_index_sql(DbKind::Postgres, "public", "orders", "x", &[], false).is_err());
     }
 }
