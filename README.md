@@ -46,21 +46,25 @@ No Electron. No background daemons. Passwords stay in your OS keychain, data edi
 
 ---
 
-## Screenshots & Demo Mode
+## Screenshots
 
-Launch **Latch** with safe sample data (no live database or credentials needed) to capture clean screenshots for **LinkedIn**, **Threads**, or docs:
+### Data Grid
+![Latch Data Grid](docs/screenshots/data-grid.png)
+
+### SQL Editor (Schema Sidebar, Find & Docked Results)
+![Latch SQL Editor](docs/screenshots/sql-editor.png)
+
+### Connection Manager (PostgreSQL, MySQL & SQLite)
+![Latch Connection Manager](docs/screenshots/connections.png)
+
+### Settings & Privacy Masking
+![Latch Settings and Data Masking](docs/screenshots/settings-masking.png)
+
+Launch **Latch** with safe sample data (no live database or credentials needed):
 
 ```bash
 cargo run --release -- --demo
 ```
-
-Recommended shots for sharing:
-1. **Connections Manager** — grouped `PRODUCTION` / `STAGING` / `LOCAL` + SQLite `Open File…`
-2. **Data Grid + Whole-Row Inspector** — toggle `Cmd+Shift+M` (Privacy Mask) for a clean security shot
-3. **Structure → Indexes / DDL** — showing composite PK, FKs, and `+ Add Index` SQL preview
-4. **SQL Editor** — docked results with pinned snapshot + `Cmd+K` Command Palette
-
-*(Drop captured PNGs into `docs/screenshots/` and embed them here.)*
 
 ---
 
@@ -194,6 +198,7 @@ The script compiles the release binary, generates `AppIcon.icns`, writes `Info.p
 - [x] Atomic JSON persistence & `saved_views.json` support (`src/store.rs`) + per-table column visibility memory
 - [x] `Cmd+P` quick-open Command Palette shortcut
 - [ ] Composite `(schema, table)` keys & composite primary key inline editing
+- [ ] Auto-check for updates (GitHub Releases API notification pill)
 - [ ] SSH tunneling *(requires optional `russh` dependency)*
 
 ---
